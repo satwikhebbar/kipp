@@ -202,7 +202,7 @@ export function createEasyBuyClassifier(
         questions[`persistent_policy_${index}`] = {
           type: "noul",
           instructions: {
-            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? Assess it only against requirements stated in the supplied policy text; do not add general health expectations or requirements from outside that text. For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Use the rationale and current and prior-week plan evidence as evidence, not as extra policy requirements. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
+            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? Assess it only against requirements stated in the supplied current policy text; do not add general health expectations or requirements from outside that text. For satisfied, check that the plan meets the policy. For trade-off, check that the rationale accurately describes a real compromise involving this policy or a hard constraint. Use rationale and current and prior-week plan evidence only as evidence about this policy. Ignore rationale claims unrelated to the current policy; they cannot establish or defeat its outcome. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
             policyId: policy.policyId,
             policy: policy.value,
             recordedOutcome: policy.outcome,
@@ -213,8 +213,9 @@ export function createEasyBuyClassifier(
             planCells: policy.planCells,
           },
           criteria: {
-            true: "The hydrated plan evidence supports the recorded outcome and rationale for this persistent policy.",
-            false: "The hydrated plan contradicts or does not support the recorded outcome or rationale.",
+            true: "The plan meets the requirements stated in the current policy text, and any rationale claim about this policy is supported by the plan evidence. Ignore unrelated or stale rationale claims.",
+            false:
+              "The plan contradicts a requirement stated in the current policy text, or a relevant policy-specific trade-off or rationale claim is unsupported. Do not reject for unrelated or stale rationale claims.",
           },
         }
       })

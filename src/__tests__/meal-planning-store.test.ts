@@ -140,6 +140,91 @@ describe("createInMemoryMealPlanningStore", () => {
     expect(kept.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toBe("Keep my Friday rule")
   })
 
+  it.each(
+    (["in-memory", "D1"] as const).flatMap((backend) =>
+      (["id", "label", "scope", "removed"] as const).map((customization) => [backend, customization] as const),
+    ),
+  )("preserves a customized or removed legacy Friday policy (%s, %s)", async (backend, customization) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const initial = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    const customized = initial.customPolicies.flatMap((policy) => {
+      if (policy.id !== "cheat-day") return [policy]
+      if (customization === "removed") return []
+      const legacy = { ...policy, value: legacyValue }
+      if (customization === "id") return [{ ...legacy, id: "family-friday-policy" }]
+      if (customization === "label") return [{ ...legacy, label: "Our Friday plan" }]
+      return [{ ...legacy, scope: "current_week" as const }]
+    })
+    const nextVersion = initial.configurationVersion + 1
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = ? WHERE chat_id = ?").run(
+        JSON.stringify(customized),
+        nextVersion,
+        CHAT,
+      )
+    } else {
+      initial.customPolicies = customized
+      initial.configurationVersion = nextVersion
+    }
+    const reloaded = await store.loadOrCreateProfile(CHAT)
+    expect(reloaded.configurationVersion).toBe(nextVersion)
+    expect(reloaded.customPolicies).toEqual(customized)
+  })
+
+  it.each([
+    "in-memory",
+    "D1",
+  ] as const)("keeps stored candidate and frozen snapshots unchanged during Friday policy migration (%s)", async (backend) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const profile = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    const legacyPolicies = profile.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+    )
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ? WHERE chat_id = ?").run(
+        JSON.stringify(legacyPolicies),
+        CHAT,
+      )
+    } else {
+      profile.customPolicies = legacyPolicies
+    }
+    const historicalCandidate = candidate({
+      Mon: { breakfast: { dish: "poha", vegetarian: true, items: ["poha"], cookMinutes: 10, priorNightPrep: false } },
+    })
+    historicalCandidate.policyOutcomes["cheat-day"] = {
+      outcome: "satisfied",
+      rationale: "The rest of the week stayed healthy and nutritious.",
+    }
+    await createPlan(
+      store,
+      createInput({
+        candidate: historicalCandidate,
+        schedule: profile.schedule,
+        establishedMealDefinitions: profile.profile.mealDefinitions ?? [],
+      }),
+    )
+    const beforeMigration = await store.activePlan(CHAT)
+    if (!beforeMigration) throw new Error("missing active legacy plan")
+    const frozenSchedule = structuredClone(beforeMigration.plan.schedule)
+    const frozenDefinitions = structuredClone(beforeMigration.plan.establishedMealDefinitions)
+    const savedCandidate = structuredClone(beforeMigration.version.candidate)
+
+    const upgraded = await store.loadOrCreateProfile(CHAT)
+    expect(upgraded.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toContain(
+      "The household may plan one special treat on Friday",
+    )
+    const afterMigration = await store.activePlan(CHAT)
+    expect(afterMigration?.plan.schedule).toEqual(frozenSchedule)
+    expect(afterMigration?.plan.establishedMealDefinitions).toEqual(frozenDefinitions)
+    expect(afterMigration?.version.candidate).toEqual(savedCandidate)
+  })
+
   it("upgrades legacy built-in cooked snacks to the explicit half-day capability", () => {
     const legacy = {
       ...SEED_PROFILE,
@@ -1031,11 +1116,18 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
       halfDays: [...(seeded.schedule.halfDays ?? [])],
       slots: seeded.schedule.slots.map(({ halfDayBehavior: _behavior, ...slot }) => slot),
     }
-    db.prepare("UPDATE meal_profile SET profile_json = ?, schedule_json = ?, version = 1 WHERE chat_id = ?").run(
-      JSON.stringify(legacyProfile),
-      JSON.stringify(legacySchedule),
-      CHAT,
+    const legacyPolicies = seeded.customPolicies.map((policy) =>
+      policy.id === "cheat-day"
+        ? {
+            ...policy,
+            value:
+              "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+          }
+        : policy,
     )
+    db.prepare(
+      "UPDATE meal_profile SET profile_json = ?, custom_policies_json = ?, schedule_json = ?, version = 1 WHERE chat_id = ?",
+    ).run(JSON.stringify(legacyProfile), JSON.stringify(legacyPolicies), JSON.stringify(legacySchedule), CHAT)
     const store = createMealPlanningStore(delayedD1)
 
     const delayedHydration = store.loadOrCreateProfile(CHAT)
