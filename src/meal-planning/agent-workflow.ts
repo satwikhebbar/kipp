@@ -8,6 +8,7 @@ import {
 } from "../agent/meal-planning-session"
 import { computeVersionCost, formatCostLine } from "../core/cost"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
+import { localDateAt } from "../core/time"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowInteractionKind } from "../core/types"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { createTelegramClient } from "../integrations/telegram"
@@ -641,7 +642,9 @@ async function prepareMealGeneration(
 /** Keeps relative wording anchored to the original command when a retry happens on a later date. */
 function retryDateReference(payload: MealPlanningWorkflowParams): string {
   if (!payload.retry) return ""
-  return `Original request instant: ${new Date(payload.invokedAtMs).toISOString()}. Interpret relative dates in the original request from this instant in the planning timezone.\n`
+  const timezone = payload.retry.week.timezone
+  const localDate = localDateAt(payload.invokedAtMs, timezone)
+  return `Original request local date: ${localDate} (${timezone}). Interpret relative dates in the original request from this local date.\n`
 }
 
 /** Publishes one durable, owner-scoped offer for an exhausted initial generation. */
@@ -690,14 +693,21 @@ async function offerMealRetry(
     await notify(env, step, chatId, MEAL_RETRY_WEEK_CLOSED, noticeStep)
     return false
   }
-  try {
-    await step.do(noticeStep, () =>
-      createTelegramClient(env.TELEGRAM_BOT_TOKEN).sendMessage(chatId, MEAL_RETRY_OFFER, {
+  const deliver = async (withButton: boolean) => {
+    const status = await store.mealRetryDeliveryStatus(chatId, event.instanceId, offer.token)
+    if (status === "stale") return
+    const telegram = createTelegramClient(env.TELEGRAM_BOT_TOKEN)
+    if (status === "week-closed") await telegram.sendMessage(chatId, MEAL_RETRY_WEEK_CLOSED)
+    else if (withButton)
+      await telegram.sendMessage(chatId, MEAL_RETRY_OFFER, {
         replyMarkup: {
           inline_keyboard: [[{ text: "Retry", callback_data: `${MEAL_RETRY_CALLBACK_PREFIX}${offer.token}` }]],
         },
-      }),
-    )
+      })
+    else await telegram.sendMessage(chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED)
+  }
+  try {
+    await step.do(noticeStep, () => deliver(true))
   } catch {
     logRuntime(env, {
       workflow: event.instanceId,
@@ -705,7 +715,7 @@ async function offerMealRetry(
       outcome: "failed",
       failureCategory: "delivery",
     })
-    await notify(env, step, chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED, `${noticeStep}-fallback`)
+    await step.do(`${noticeStep}-fallback`, () => deliver(false))
   }
   return true
 }

@@ -53,6 +53,11 @@ interface RetryOffer {
 export interface MealRetryStore {
   admitMealCommand(input: StartPlanGenerationInput & { invokedAtMs: number; updateOrder: number }): Promise<boolean>
   armMealRetry(offer: RetryOffer): Promise<"offered" | "week-closed" | "stale">
+  mealRetryDeliveryStatus(
+    chatId: string,
+    generationId: string,
+    token: string,
+  ): Promise<"offered" | "week-closed" | "stale">
   claimMealRetry(input: { chatId: string; userId: string; token: string; workflowId: string }): Promise<ClaimResult>
   admitMealRetry(input: RetryAdmission): Promise<"admitted" | "profile-changed" | MealRetryOutcome>
   rejectMealRetry(identity: MealRetryIdentity, reason: Rejection): Promise<MealRetryOutcome>
@@ -177,6 +182,17 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
       return row.week_closed ? "week-closed" : "stale"
     },
 
+    async mealRetryDeliveryStatus(chatId, generationId, token) {
+      const row = await db
+        .prepare(`SELECT (state = 'week-closed' OR week_end <= ${DB_NOW}) AS closed, expires_at > ${DB_NOW} AS unexpired
+        FROM meal_plan_retry WHERE chat_id = ? AND generation_id = ? AND token = ?
+          AND state IN ('offered', 'pending', 'week-closed')`)
+        .bind(chatId, generationId, token)
+        .first<{ closed: number; unexpired: number }>()
+      if (row?.closed) return "week-closed"
+      return row?.unexpired ? "offered" : "stale"
+    },
+
     async claimMealRetry(input) {
       const { chatId, userId, token, workflowId } = input
       const scope = [chatId, token, userId] as const
@@ -250,6 +266,25 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
     },
 
     async rejectMealRetry(identity, reason) {
+      const admittedKey = [identity.chatId, identity.workflowId, identity.token, identity.workflowId] as const
+      const admittedMatch = "chat_id = ? AND generation_id = ? AND token = ? AND retry_workflow_id = ?"
+      // A lost admission response can leave this instance with a lease even though planning never started.
+      const releaseUncheckpointed =
+        reason === "start-failed"
+          ? [
+              db
+                .prepare(`UPDATE meal_plan_retry SET state = 'start-failed'
+          WHERE ${admittedMatch} AND state = 'used'
+            AND EXISTS (SELECT 1 FROM meal_plan_generation AS lease
+              WHERE lease.chat_id = meal_plan_retry.chat_id AND lease.generation_id = meal_plan_retry.generation_id
+                AND lease.status = 'generating')`)
+                .bind(...admittedKey),
+              db
+                .prepare(`DELETE FROM meal_plan_generation WHERE chat_id = ? AND generation_id = ?
+          AND EXISTS (SELECT 1 FROM meal_plan_retry WHERE ${admittedMatch} AND state = 'start-failed')`)
+                .bind(identity.chatId, identity.workflowId, ...admittedKey),
+            ]
+          : []
       const results = await db.batch<Pick<RetryRow, "state">>([
         db
           .prepare(`UPDATE meal_plan_retry SET
@@ -257,6 +292,7 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
             WHEN ? = 'week-closed' THEN 'week-closed' WHEN expires_at <= ${DB_NOW} THEN 'expired' ELSE ? END,
           request_json = NULL WHERE ${pendingMatch}`)
           .bind(reason, reason, ...pendingKey(identity)),
+        ...releaseUncheckpointed,
         db
           .prepare("SELECT state FROM meal_plan_retry WHERE chat_id = ? AND token = ?")
           .bind(identity.chatId, identity.token),
@@ -362,6 +398,15 @@ export function createMemoryMealRetryStore(
       return weekCutoff <= now ? "week-closed" : "stale"
     },
 
+    async mealRetryDeliveryStatus(chatId, generationId, token) {
+      const row = rows.get(chatId)
+      if (row?.generation_id !== generationId || row.token !== token) return "stale"
+      const now = new Date().toISOString()
+      if (row.state !== "offered" && row.state !== "pending" && row.state !== "week-closed") return "stale"
+      if (row.state === "week-closed" || (row.week_end && row.week_end <= now)) return "week-closed"
+      return row.expires_at && row.expires_at > now ? "offered" : "stale"
+    },
+
     async claimMealRetry({ chatId, userId, token, workflowId }) {
       const row = rows.get(chatId)
       if (!row || row.token !== token || row.owner_id !== userId) return { outcome: "stale" }
@@ -400,6 +445,18 @@ export function createMemoryMealRetryStore(
     async rejectMealRetry(identity, reason) {
       const row = rows.get(identity.chatId)
       if (!row || row.token !== identity.token) return "stale"
+      const lease = generations.get(identity.chatId)
+      if (
+        reason === "start-failed" &&
+        row.state === "used" &&
+        row.generation_id === identity.workflowId &&
+        row.retry_workflow_id === identity.workflowId &&
+        lease?.generationId === identity.workflowId &&
+        lease.status === "generating"
+      ) {
+        row.state = "start-failed"
+        generations.delete(identity.chatId)
+      }
       if (matches(row, identity)) {
         const now = new Date().toISOString()
         if (row.week_end && row.week_end <= now) row.state = "week-closed"

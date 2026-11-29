@@ -632,6 +632,98 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it("settles an admitted retry and releases its lease when every admission checkpoint is lost", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    const store = createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database)
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    const retryId = wf.created[1].id
+    mockGenerate.mockClear()
+
+    const step = liveStep()
+    let lostCheckpoints = 0
+    step.do.mockImplementation(async (name, fn) => {
+      if (name !== "meal-retry-admit-0") return fn()
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(await fn()).toBe("admitted")
+        expect((await store.activePlanGeneration("100"))?.generationId).toBe(retryId)
+        expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("used")
+        lostCheckpoints++
+      }
+      throw new Error("admission committed but its checkpoint was lost after retries")
+    })
+    await startedWorkflowRun(wf, env, step).run
+    expect(lostCheckpoints).toBe(3)
+    expect(await store.activePlanGeneration("100")).toBeNull()
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("start-failed")
+    const notice = await waitForMessageText(network, "I couldn't start the retry. Run /mealplan")
+    await handleTelegramWebhook(callback(token, 11), env)
+    await waitForMessageText(network, "I couldn't start the retry. Run /mealplan", notice)
+    expect(wf.created).toHaveLength(2)
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    "superseded",
+    "offer expired",
+    "week closed",
+  ])("rechecks a paused Retry delivery when %s", async (change) => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    const store = createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database)
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-notify-initial-session-incomplete-missing-required-handoff") {
+        expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("offered")
+        if (change === "superseded") {
+          await store.admitMealCommand({
+            chatId: "100",
+            generationId: "newer",
+            invokedAtMs: Date.now() + 1000,
+            updateOrder: 2,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          })
+        } else {
+          vitest.setSystemTime(new Date(change === "offer expired" ? "2026-09-10T03:30:00Z" : "2026-09-12T18:29:59Z"))
+        }
+      }
+      return fn()
+    })
+    await startedWorkflowRun(wf, env, step).run
+    const sent = network.getState().telegramMessages
+    expect(sent.some((item) => item.replyMarkup?.inline_keyboard)).toBe(false)
+    expect(sent.some((item) => item.text.includes("That planning week has closed"))).toBe(change === "week closed")
+    if (change === "superseded") expect((await store.activePlanGeneration("100"))?.generationId).toBe("newer")
+  })
+
+  it("anchors retry extraction to the original local date when UTC was still on the previous day", async () => {
+    vitest.setSystemTime(new Date("2026-09-07T19:00:00Z")) // Tuesday 00:30 in Asia/Kolkata.
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan tomorrow is a half-day"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    vitest.setSystemTime(new Date("2026-09-08T18:45:00Z")) // Wednesday 00:15 in Asia/Kolkata.
+    await handleTelegramWebhook(callback(token), env)
+    mockGenerate.mockClear()
+    queueInitialPlan(seedCandidate())
+    await startedWorkflowRun(wf, env).run
+    const extraction = mockGenerate.mock.calls[0][0]
+    expect(extraction.tools[0].name).toBe("extract_week_context")
+    expect(extraction.messages[0].text).toContain("Original request local date: 2026-09-08 (Asia/Kolkata)")
+    expect(extraction.messages[1].text).toBe("tomorrow is a half-day")
+  })
+
   it("takes /mealplan through plan v1, the feedback button, a force-reply prompt, and a v2 revision", async () => {
     const base = seedCandidate()
     const revised = seedCandidate({ day: "Mon", slot: "snack1", cell: cell("idli", ["rice"], "snack1") })

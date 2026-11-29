@@ -156,6 +156,34 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
       vi.useRealTimers()
     }
   })
+
+  it.each([false, true])("settles lost admission without releasing another lease (replaced=%s)", async (replaced) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, button, request } = await offeredRetry()
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: request.week.weekEnd,
+        }),
+      ).resolves.toBe("admitted")
+
+      if (replaced) await store.startPlanGeneration({ ...lease, generationId: "different-run" })
+      const outcome = replaced ? "used" : "start-failed"
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe(replaced ? "different-run" : undefined)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 function candidate(grid = {}): MealPlanCandidate {
