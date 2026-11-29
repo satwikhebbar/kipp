@@ -91,16 +91,19 @@ export interface PersistentPolicyCheck {
 
 type PolicyFact = "morning-cooking" | "prior-night-prep" | "prior-week-repeat" | "easy-buy" | "packed-food-not-dry"
 type PolicyGap = "dryness-unknown" | "packing-time-unknown"
-type PolicyEvidence = { detail: string; day?: string; slot?: string } & (
-  | { kind: "fact"; reason: PolicyFact }
-  | { kind: "gap"; reason: PolicyGap }
-)
+type PolicyEvidence =
+  | ({ detail: string; day?: string; slot?: string } & (
+      | { kind: "fact"; reason: PolicyFact }
+      | { kind: "gap"; reason: PolicyGap }
+    ))
+  | { kind: "clarification"; ordinal: number }
 
 export interface PolicyVerificationDiagnostic {
   verdict: "supported" | "contradicted" | "uncertain" | "verifier-error"
   reason:
     | PolicyFact
     | "claim-supported"
+    | "parent-clarification"
     | "ambiguous-score"
     | "missing-evidence-choice"
     | "missing-primary-answer"
@@ -178,7 +181,7 @@ const NO_SPECIFIC_EVIDENCE = "no_specific_evidence"
 const POLICY_CLARIFICATION_GUIDANCE =
   "Treat clarificationExchanges as parent-provided context. Use only facts that clearly apply to this policy and the relevant planned meal or scope, including later corrections. Keep these facts separate from the selected meal definition's packing facts. An unrelated or inconclusive reply leaves the evidence gap open."
 
-/** Builds question-local options backed by the exact hydrated plan and comparison baseline. */
+/** Builds question-local options from the plan, comparison baseline, and accepted replies. */
 function policyEvidenceOptions(policy: PersistentPolicyCheck, index: number): ReadonlyMap<string, PolicyEvidence> {
   const options: PolicyEvidence[] = []
   for (const cell of policy.planCells) {
@@ -229,6 +232,9 @@ function policyEvidenceOptions(policy: PersistentPolicyCheck, index: number): Re
   }
   for (const item of policy.easyBuys)
     options.push({ kind: "fact", reason: "easy-buy", detail: `The plan lists ${item} as an easy buy.` })
+  policy.clarificationExchanges?.forEach((_, exchangeIndex) => {
+    options.push({ kind: "clarification", ordinal: exchangeIndex + 1 })
+  })
   return new Map(options.map((option, optionIndex) => [`e_${index}_${optionIndex}`, option]))
 }
 
@@ -266,6 +272,14 @@ function classifyPolicyOutcome(
 
   const evidence = citation?.type === "choice" ? options.get(citation.choice) : undefined
   const negative = score <= 1 - threshold
+  if (negative && evidence?.kind === "clarification")
+    return {
+      ...base,
+      score,
+      verdict: "contradicted",
+      reason: "parent-clarification",
+      detail: `${claim} is contradicted by accepted parent clarification ${evidence.ordinal}. Use that reply to revise the plan or the recorded claim.`,
+    }
   if (negative && evidence?.kind === "fact")
     return {
       ...base,
@@ -372,13 +386,16 @@ export function createEasyBuyClassifier(
         const options = policyEvidenceOptions(policy, index)
         questions[`persistent_policy_evidence_${index}`] = {
           type: "choice",
-          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Which single option explains why the evidence contradicts this claim or why the facts are insufficient to judge it? Choose a fact only if it contradicts this outcome or rationale under the exact policy, respecting qualifiers, exceptions, and truthful trade-offs. Choose a gap only if the fact is still missing after considering applicable clarifications and prevents judging the claim. For a supported claim or no relevant listed option, choose no_specific_evidence.`,
+          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Which single option explains why the evidence contradicts this claim or why the facts are insufficient to judge it? Choose a recorded fact or a parent clarification only if it directly contradicts this outcome or rationale under the exact policy, respecting qualifiers, exceptions, and truthful trade-offs. A clarification's number is its one-based position in clarificationExchanges. Choose a gap only if the fact is still missing after considering applicable clarifications and prevents judging the claim. For a supported claim or no relevant listed option, choose no_specific_evidence.`,
           criteria: {
-            [NO_SPECIFIC_EVIDENCE]: "No listed fact contradicts the claim and no listed gap explains uncertainty.",
+            [NO_SPECIFIC_EVIDENCE]:
+              "No listed fact or clarification contradicts the claim and no listed gap explains uncertainty.",
             ...Object.fromEntries(
               [...options].map(([id, option]) => [
                 id,
-                `${option.kind === "fact" ? "Recorded fact" : "Missing fact"}. ${option.detail}`,
+                option.kind === "clarification"
+                  ? `Accepted parent clarification ${option.ordinal}.`
+                  : `${option.kind === "fact" ? "Recorded fact" : "Missing fact"}. ${option.detail}`,
               ]),
             ),
           },
