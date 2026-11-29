@@ -82,8 +82,7 @@ function isProvisional(selection: MealSelection): selection is Extract<MealSelec
 
 /**
  * Converts the compact LLM selection contract to the durable MealCell contract.
- * This is intentionally separate from evaluation so no generated metadata reaches
- * the evaluator, persistence, rendering, or recipe-video enrichment layers.
+ * Packing facts for exact selections travel separately from the durable cells.
  */
 export function hydrateMealPlan(
   selectionCandidate: MealPlanSelectionCandidate,
@@ -101,6 +100,7 @@ export function hydrateMealPlan(
   const generated: MealDefinition[] = []
   const generatedNames = new Set<string>()
   const grid: Record<string, Record<string, MealCell>> = {}
+  const packedFoodByCell = new Map<MealCell, NonNullable<MealDefinition["packedFood"]>>()
   const availableIngredientNames = [
     ...context.weeklyInventory.items.filter((item) => item.status !== "unavailable").map((item) => item.name),
     ...context.profile.pantryBaseline,
@@ -269,13 +269,15 @@ export function hydrateMealPlan(
       const priorNightPrep =
         definition.priorNightPrep === "required" ||
         (definition.priorNightPrep === "optional" && selectionUsesPrep(selection))
-      cells[slotId] = {
+      const cell: MealCell = {
         dish: definition.name,
         vegetarian: true,
         items: resolvedIngredients,
         cookMinutes: definition.typicalCookMinutes,
         priorNightPrep,
       }
+      cells[slotId] = cell
+      if (definition.packedFood) packedFoodByCell.set(cell, definition.packedFood)
     }
   }
 
@@ -285,6 +287,7 @@ export function hydrateMealPlan(
         ? { grid, easyBuys: selectionCandidate.easyBuys, policyOutcomes: selectionCandidate.policyOutcomes }
         : undefined,
     provisionalMealDefinitions: [...inherited, ...generated],
+    packedFoodByCell,
     failures,
   }
 }

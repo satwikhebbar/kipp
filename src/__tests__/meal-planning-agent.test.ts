@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import {
   createEvaluateMealPlanTool,
   mealPlanSelectionCandidateFromWire,
@@ -19,8 +19,13 @@ import type {
   MealPlanSelectionCandidate,
 } from "../meal-planning/types"
 import type { ToolProviderClient } from "../providers"
-import { strictToolDeclaration, ToolProviderProtocolError } from "../providers/llm"
-import type { DecisionAnswer, DecisionState, DecisionsClient } from "../providers/openrouter-decisions"
+import { strictToolDeclaration } from "../providers/llm"
+import {
+  createOpenRouterDecisionsClient,
+  type DecisionAnswer,
+  type DecisionState,
+  type DecisionsClient,
+} from "../providers/openrouter-decisions"
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const SLOT_COOK: Record<string, number> = { breakfast: 15, snack1: 0, snack2: 0, "school-lunch": 20, "home-lunch": 20 }
@@ -262,7 +267,7 @@ function firstPolicyEvidence(state: DecisionState) {
     state.policyEvidence as Record<
       string,
       {
-        planCells: { slot: string; priorNightPrep: boolean }[]
+        planCells: { day: string; slot: string; priorNightPrep: boolean; packedFood?: { dry: boolean } }[]
         priorWeekPlanCells: { day: string; slot: string; dish: string }[]
       }
     >
@@ -817,11 +822,11 @@ describe("bounded meal-planning agent session", () => {
       true,
     ],
     [
-      "missing dryness",
+      "missing packing time",
       0.55,
-      "whether Mon snack1 is dry",
+      "how long Mon snack1 takes to pack",
       "persistent_policy_outcome_unverified",
-      "is dry when packed",
+      "takes to pack",
       true,
     ],
     ["missing location", 0.55, undefined, "persistent_policy_outcome_unverified", "could not identify evidence", false],
@@ -917,6 +922,72 @@ describe("bounded meal-planning agent session", () => {
       })
     expect(proposal.output).toMatchObject({ ok: false, rejectionCodes: [code] })
     expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
+  it("uses exact revision selections for packing facts and preserves uncertainty for untouched cells", async () => {
+    const policy = {
+      id: "snack-policy",
+      label: "Dry school snacks",
+      scope: "persistent" as const,
+      value: "Pack dry snacks.",
+    }
+    const base = passingCandidate()
+    base.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "The snacks are dry." }
+    const feedback = { id: "edit-snack", text: "Use poha for Monday snack1.", scope: { day: "Mon", slot: "snack1" } }
+    const sessionContext = context({
+      customPolicies: [policy],
+      request: { kind: "revision", text: feedback.text },
+      feedbackItems: [feedback],
+      recentPlan: base.grid,
+    })
+    const patch = { grid: { Mon: { snack1: { mealDefinitionId: "fixture_poha_snack1" } } } }
+    const decisions = policyDecisions(0.55)
+    vi.mocked(decisions.decide).mockImplementationOnce(async ({ state, questions }) => {
+      const { planCells } = firstPolicyEvidence(state)
+      expect(planCells.find((cell) => cell.day === "Mon" && cell.slot === "snack1")).toMatchObject({
+        packedFood: { dry: true, suitable: true },
+      })
+      expect(planCells.find((cell) => cell.day === "Tue" && cell.slot === "snack1")).not.toHaveProperty("packedFood")
+      const choice = questions.persistent_policy_evidence_0
+      if (choice?.type !== "choice") throw new Error("Expected an evidence choice")
+      expect(Object.values(choice.criteria)).not.toContainEqual(expect.stringContaining("whether Mon snack1 is dry"))
+      return {
+        id: "gen",
+        model: "decisions",
+        provider: "OpenAI",
+        answers: policyDecisionAnswers(questions, 0.55, "whether Tue snack1 is dry"),
+        usage: { inputTokens: 5, outputTokens: 0, costUsd: 0.002 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluatePatchResponse(patch),
+        clarifyResponse({
+          message: "Is Tuesday's snack dry?",
+          reasonCodes: ["persistent_policy_outcome_unverified"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: feedback.text }],
+      { context: sessionContext, revisionBaseCandidate: base, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    if (evaluation?.role !== "tool") throw new Error("Missing policy evaluation")
+    expect(evaluation.output).toMatchObject({
+      ok: true,
+      output: {
+        failures: [
+          {
+            code: "persistent_policy_outcome_unverified",
+            day: "Tue",
+            slot: "snack1",
+            detail: expect.stringContaining("whether Tue snack1 is dry"),
+          },
+        ],
+      },
+    })
   })
 
   it("reclassifies repaired evidence after an unusable answer and counts returned usage once per request", async () => {
@@ -1101,18 +1172,15 @@ describe("bounded meal-planning agent session", () => {
   })
 
   it.each([
-    "request-failure",
-    "protocol-error",
-  ] as const)("blocks a proposal and retries after a verifier %s", async (failure) => {
-    let decisionCalls = 0
-    const decisions: DecisionsClient = {
-      async decide() {
-        decisionCalls += 1
-        throw failure === "request-failure"
-          ? new Error("Decisions endpoint unavailable")
-          : new ToolProviderProtocolError("private provider payload")
-      },
-    }
+    ["network failure", undefined, "request-failure", "the verifier was unavailable"],
+    ["invalid JSON", "<private provider payload>", "protocol-error", "the verifier returned no usable verdict"],
+    ["null JSON", "null", "protocol-error", "the verifier returned no usable verdict"],
+  ] as const)("blocks a proposal and retries after %s from Decisions", async (_, body, failure, explanation) => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (body === undefined) throw new TypeError("Decisions network failure")
+      return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } })
+    })
+    onTestFinished(() => fetch.mockRestore())
     const policy = {
       id: "snack-policy",
       label: "Dry school snacks",
@@ -1133,10 +1201,10 @@ describe("bounded meal-planning agent session", () => {
     const onPolicyVerification = vi.fn()
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
       context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
-      easyBuyClassifier: createEasyBuyClassifier(decisions),
+      easyBuyClassifier: createEasyBuyClassifier(createOpenRouterDecisionsClient("test-key")),
       onPolicyVerification,
     })
-    expect(decisionCalls).toBe(2)
+    expect(fetch).toHaveBeenCalledTimes(2)
     expect(onPolicyVerification.mock.calls).toEqual(
       [1, 2].map((batch) => [batch, 1, { verdict: "verifier-error", reason: failure }]),
     )
@@ -1148,18 +1216,19 @@ describe("bounded meal-planning agent session", () => {
     const evaluationMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
     )
-    if (evaluationMessage?.role === "tool")
-      expect(evaluationMessage.output).toMatchObject({
-        ok: true,
-        output: {
-          failures: expect.arrayContaining([
-            expect.objectContaining({
-              code: "persistent_policy_verifier_error",
-              detail: expect.stringContaining(policy.id),
-            }),
-          ]),
-        },
-      })
+    if (evaluationMessage?.role !== "tool") throw new Error("Missing policy evaluation")
+    expect(evaluationMessage.output).toMatchObject({
+      ok: true,
+      output: {
+        failures: expect.arrayContaining([
+          expect.objectContaining({
+            code: "persistent_policy_verifier_error",
+            detail: expect.stringContaining(`${explanation} (policy id: ${policy.id})`),
+          }),
+        ]),
+      },
+    })
+    expect(JSON.stringify(evaluationMessage.output)).not.toContain("private provider payload")
     const proposalMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "propose_plan",
     )

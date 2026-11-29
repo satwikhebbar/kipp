@@ -125,6 +125,30 @@ describe("persistent policy classifier", () => {
     }
   })
 
+  it("offers recorded non-dry packing as a fact without offering a dryness gap", async () => {
+    const result = await classifyPolicies(
+      (questions) => {
+        const question = questions.persistent_policy_evidence_0
+        if (question.type !== "choice") throw new Error("Expected an evidence choice")
+        expect(Object.values(question.criteria)).not.toContainEqual(
+          expect.stringContaining("whether Mon snack1 is dry"),
+        )
+        const fact = Object.entries(question.criteria).find(([, detail]) =>
+          String(detail).includes("recorded as non-dry"),
+        )
+        expect(fact).toBeDefined()
+        return {
+          persistent_policy_0: { type: "noul", noul: 0.01 },
+          persistent_policy_evidence_0: { type: "choice", choice: fact?.[0] ?? "" },
+        }
+      },
+      { ...check, planCells: check.planCells.map((cell) => ({ ...cell, packedFood: { suitable: true, dry: false } })) },
+    )
+    expect(result.policyOutcomes).toMatchObject([
+      { verdict: "contradicted", reason: "packed-food-not-dry", day: "Mon", slot: "snack1" },
+    ])
+  })
+
   it.each([
     [undefined, "missing-primary-answer"],
     [{ type: "noul", noul: Number.NaN }, "invalid-primary-answer"],

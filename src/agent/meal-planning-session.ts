@@ -531,11 +531,15 @@ function persistentPolicyChecks(
       })),
     )
   const morningSlots = new Set(context.schedule.slots.filter(countsTowardMorningCooking).map((slot) => slot.id))
-  const currentWeekPlanCells = planCells(candidate.grid).map((cell) => ({
-    ...cell,
-    morningCookingSlot: morningSlots.has(cell.slot),
-    packedSlot: effectiveMealSlot(context, cell.day, cell.slot)?.packed === true,
-  }))
+  const currentWeekPlanCells = planCells(candidate.grid).map((cell) => {
+    const packedFood = selection.packedFoodByCell.get(candidate.grid[cell.day][cell.slot])
+    return {
+      ...cell,
+      morningCookingSlot: morningSlots.has(cell.slot),
+      packedSlot: effectiveMealSlot(context, cell.day, cell.slot)?.packed === true,
+      ...(packedFood ? { packedFood } : {}),
+    }
+  })
   const priorWeekPlanCells = planCells(context.priorWeekPlan)
   return context.customPolicies.flatMap((policy) => {
     if (policy.scope !== "persistent") return []

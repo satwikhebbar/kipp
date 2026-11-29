@@ -78,10 +78,11 @@ export interface PersistentPolicyCheck {
     priorNightPrep: boolean
     morningCookingSlot?: boolean
     packedSlot?: boolean
+    packedFood?: { suitable: boolean; dry: boolean }
   }[]
 }
 
-type PolicyFact = "morning-cooking" | "prior-night-prep" | "prior-week-repeat" | "easy-buy"
+type PolicyFact = "morning-cooking" | "prior-night-prep" | "prior-week-repeat" | "easy-buy" | "packed-food-not-dry"
 type PolicyGap = "dryness-unknown" | "packing-time-unknown"
 type PolicyEvidence = { detail: string; day?: string; slot?: string } & (
   | { kind: "fact"; reason: PolicyFact }
@@ -195,12 +196,20 @@ function policyEvidenceOptions(policy: PersistentPolicyCheck, index: number): Re
         detail: `${where} repeats the dish from the same slot last week.`,
       })
     if (cell.packedSlot) {
-      options.push({
-        ...location,
-        kind: "gap",
-        reason: "dryness-unknown",
-        detail: `The plan does not establish whether ${where} is dry when packed.`,
-      })
+      if (cell.packedFood?.dry === undefined)
+        options.push({
+          ...location,
+          kind: "gap",
+          reason: "dryness-unknown",
+          detail: `The plan does not establish whether ${where} is dry when packed.`,
+        })
+      else if (!cell.packedFood.dry)
+        options.push({
+          ...location,
+          kind: "fact",
+          reason: "packed-food-not-dry",
+          detail: `The selected meal for ${where} is recorded as non-dry when packed.`,
+        })
       options.push({
         ...location,
         kind: "gap",

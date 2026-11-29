@@ -330,6 +330,8 @@ export interface MealPlanSelectionPatch {
 
 export interface MealPlanHydrationResult {
   candidate?: MealPlanCandidate
+  /** Packing facts from exact selections hydrated in this operation, keyed by transient cell identity. */
+  packedFoodByCell: ReadonlyMap<MealCell, NonNullable<MealDefinition["packedFood"]>>
   provisionalMealDefinitions: MealDefinition[]
   failures: MealPlanFailure[]
 }
