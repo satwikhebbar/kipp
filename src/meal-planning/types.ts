@@ -329,6 +329,8 @@ export interface MealPlanSelectionPatch {
 
 export interface MealPlanHydrationResult {
   candidate?: MealPlanCandidate
+  /** Transient day-and-slot keys (separated by a NUL) approved by the selected established definition. */
+  catalogApprovedPackedCells: ReadonlySet<string>
   provisionalMealDefinitions: MealDefinition[]
   failures: MealPlanFailure[]
 }

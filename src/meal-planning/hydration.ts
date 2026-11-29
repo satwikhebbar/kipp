@@ -100,6 +100,7 @@ export function hydrateMealPlan(
   const allNames = new Set([...established, ...inherited].flatMap(definitionNames))
   const generated: MealDefinition[] = []
   const generatedNames = new Set<string>()
+  const catalogApprovedPackedCells = new Set<string>()
   const grid: Record<string, Record<string, MealCell>> = {}
   const availableIngredientNames = [
     ...context.weeklyInventory.items.filter((item) => item.status !== "unavailable").map((item) => item.name),
@@ -247,7 +248,8 @@ export function hydrateMealPlan(
       })
 
       const slot = effectiveMealSlot(context, day, slotId)
-      if (!mealDefinitionFitsSlot(definition, context, day, slotId)) {
+      const fitsSlot = mealDefinitionFitsSlot(definition, context, day, slotId)
+      if (!fitsSlot) {
         failures.push({
           code: "slot_unsuitable",
           day,
@@ -263,6 +265,15 @@ export function hydrateMealPlan(
             slot: slotId,
             detail: `${definition.name} is not suitable for this packed slot`,
           })
+        } else if (
+          fitsSlot &&
+          isKnown(selection) &&
+          resolvedIngredients.length === definition.requiredIngredients.length &&
+          definition.requiredIngredients.every(
+            (ingredient, index) => normalizeIngredient(ingredient) === normalizeIngredient(resolvedIngredients[index]),
+          )
+        ) {
+          catalogApprovedPackedCells.add(position)
         }
       }
 
@@ -284,6 +295,7 @@ export function hydrateMealPlan(
       failures.length === 0
         ? { grid, easyBuys: selectionCandidate.easyBuys, policyOutcomes: selectionCandidate.policyOutcomes }
         : undefined,
+    catalogApprovedPackedCells: failures.length === 0 ? catalogApprovedPackedCells : new Set(),
     provisionalMealDefinitions: [...inherited, ...generated],
     failures,
   }
@@ -292,8 +304,7 @@ export function hydrateMealPlan(
 /**
  * Hydrates only a revision's changed selections, then overlays them on the
  * authoritative active candidate. Omitted cells remain byte-for-byte the
- * existing hydrated MealCells; the model never has to reverse-map them to
- * opaque catalog IDs.
+ * existing hydrated MealCells and have no current catalog selection evidence.
  */
 export function hydrateMealPlanPatch(
   patch: MealPlanSelectionPatch,
