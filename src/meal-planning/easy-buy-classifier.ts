@@ -199,6 +199,18 @@ export function createEasyBuyClassifier(
         }
       })
       persistentPolicies.forEach((policy, index) => {
+        const criteria =
+          policy.outcome === "satisfied"
+            ? {
+                true: "The plan meets the requirements stated in the current policy text, and any rationale claim about this policy is supported by the plan evidence. Ignore unrelated or stale rationale claims.",
+                false:
+                  "The plan fails a requirement stated in the current policy text, or a relevant policy-specific rationale claim is unsupported. Do not reject for unrelated or stale rationale claims.",
+              }
+            : {
+                true: "The plan shows an actual shortfall or compromise against this policy, and the rationale accurately describes that policy-specific trade-off using the plan, inventory, or other supplied evidence. A trade-off need not fully satisfy the policy. Ignore unrelated or stale rationale claims.",
+                false:
+                  "No actual shortfall or compromise against this policy is shown, or the rationale's policy-specific explanation is unsupported by supplied evidence. Do not reject a truthful trade-off merely because the plan does not fully satisfy the policy, and ignore unrelated or stale rationale claims.",
+              }
         questions[`persistent_policy_${index}`] = {
           type: "noul",
           instructions: {
@@ -212,11 +224,7 @@ export function createEasyBuyClassifier(
             priorWeekPlanCells: policy.priorWeekPlanCells,
             planCells: policy.planCells,
           },
-          criteria: {
-            true: "The plan meets the requirements stated in the current policy text, and any rationale claim about this policy is supported by the plan evidence. Ignore unrelated or stale rationale claims.",
-            false:
-              "The plan contradicts a requirement stated in the current policy text, or a relevant policy-specific trade-off or rationale claim is unsupported. Do not reject for unrelated or stale rationale claims.",
-          },
+          criteria,
         }
       })
       feedbackChecks.forEach((check, index) => {
