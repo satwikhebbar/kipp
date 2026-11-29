@@ -2043,6 +2043,108 @@ describe("structured meal hydration", () => {
     expect(result.candidate?.grid.Mon["home-lunch"].items).toEqual(["Rajma", "rice"])
   })
 
+  it("reports the full pantry spelling for an invalid poha alias and permits a direct match", () => {
+    const poha = { ...definition, requiredIngredients: ["flattened rice"] }
+    const context = baseContext({
+      profile: { ...SEED_PROFILE, mealDefinitions: [poha], pantryBaseline: ["flattened rice (poha)"] },
+      weeklyInventory: { items: [], notes: [] },
+    })
+    const selection = {
+      grid: { Mon: { breakfast: { mealDefinitionId: poha.id, ingredientAliasesUsed: { poha: "flattened rice" } } } },
+      easyBuys: [],
+      policyOutcomes: {},
+    }
+    const result = hydrateMealPlan(selection, context)
+    expect(result.failures.find((failure) => failure.code === "invalid_ingredient_alias")?.detail).toContain(
+      '"flattened rice (poha)"',
+    )
+    context.profile.pantryBaseline = ["flattened rice"]
+    expect(hydrateMealPlan(selection, context).failures[0].detail).toContain("remove the alias")
+    expect(
+      hydrateMealPlan({ ...selection, grid: { Mon: { breakfast: { mealDefinitionId: poha.id } } } }, context).candidate
+        ?.grid.Mon.breakfast.items,
+    ).toEqual(["flattened rice"])
+  })
+
+  it("does not suggest ambiguous or explicitly unavailable parenthetical entries", () => {
+    const poha = { ...definition, requiredIngredients: ["flattened rice"] }
+    const context = baseContext({
+      profile: {
+        ...SEED_PROFILE,
+        mealDefinitions: [poha],
+        pantryBaseline: ["flattened rice (poha)", "red rice (poha)"],
+      },
+      weeklyInventory: { items: [], notes: [] },
+    })
+    const selection = {
+      grid: { Mon: { breakfast: { mealDefinitionId: poha.id, ingredientAliasesUsed: { poha: "flattened rice" } } } },
+      easyBuys: [],
+      policyOutcomes: {},
+    }
+    const detail = () =>
+      hydrateMealPlan(selection, context).failures.find((failure) => failure.code === "invalid_ingredient_alias")
+        ?.detail
+    expect(detail()).not.toContain("available entry")
+    context.profile.pantryBaseline = []
+    context.weeklyInventory.items = [{ name: "flattened rice (poha)", status: "unavailable" }]
+    expect(detail()).not.toContain("available entry")
+  })
+
+  it("uses a permitted choice alias while preferring direct matches", () => {
+    const context = baseContext({
+      profile: {
+        ...SEED_PROFILE,
+        mealDefinitions: [definition],
+        pantryBaseline: ["wheat flour", "paneer", "cottage cheese"],
+      },
+      weeklyInventory: { items: [], notes: [] },
+    })
+    const result = hydrateMealPlan(
+      {
+        grid: {
+          Mon: {
+            breakfast: {
+              mealDefinitionId: definition.id,
+              ingredientChoices: ["paneer"],
+              ingredientAliasesUsed: { "cottage cheese": "paneer" },
+            },
+          },
+        },
+        easyBuys: [],
+        policyOutcomes: {},
+      },
+      context,
+    )
+    expect(result.failures).toEqual([])
+    expect(result.candidate?.grid.Mon.breakfast.items).toEqual(["wheat flour", "paneer"])
+  })
+
+  it("explains each invalid alias condition", () => {
+    const context = baseContext({
+      profile: { ...SEED_PROFILE, mealDefinitions: [definition], pantryBaseline: ["wheat flour", "first", "second"] },
+      weeklyInventory: { items: [], notes: [] },
+    })
+    const evaluate = (ingredientAliasesUsed: Record<string, string>) =>
+      hydrateMealPlan(
+        {
+          grid: { Mon: { breakfast: { mealDefinitionId: definition.id, ingredientAliasesUsed } } },
+          easyBuys: [],
+          policyOutcomes: {},
+        },
+        context,
+      ).failures.filter((failure) => failure.code === "invalid_ingredient_alias")
+    expect(evaluate({ " ": "wheat flour" })[0].detail).toContain("blank")
+    expect(evaluate({ first: " " })[0].detail).toContain("blank")
+    expect(evaluate({ missing: "wheat flour" })[0].detail).toContain("source is not")
+    expect(evaluate({ first: "unknown" })[0].detail).toContain("target is not")
+    expect(evaluate({ first: "wheat flour", second: "wheat flour" })[0]).toMatchObject({
+      day: "Mon",
+      slot: "breakfast",
+      detail: expect.stringContaining("already mapped"),
+    })
+    expect(evaluate({ first: "wheat flour", FIRST: "wheat flour" })[0].detail).toContain("already mapped")
+  })
+
   it("accepts the pantry rava alias for Upma's semolina ingredient", () => {
     const upma = {
       id: "meal-upma",

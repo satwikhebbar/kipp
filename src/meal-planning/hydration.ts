@@ -14,6 +14,21 @@ import type {
   NewMealProposal,
 } from "./types"
 
+const MAX_HINT_LENGTH = 120
+const FIRST_PRINTABLE_ASCII = 32
+const DELETE_CHARACTER = 127
+
+/** Check whether an ingredient spelling is safe to include in feedback. */
+function safeHint(value: string): boolean {
+  return (
+    value.length <= MAX_HINT_LENGTH &&
+    [...value].every((character) => {
+      const code = character.charCodeAt(0)
+      return code >= FIRST_PRINTABLE_ASCII && code !== DELETE_CHARACTER
+    })
+  )
+}
+
 /** Definition names. */
 function definitionNames(definition: MealDefinition): string[] {
   return [definition.name, ...(definition.aliases ?? [])].map((value) => value.trim().toLocaleLowerCase())
@@ -210,22 +225,45 @@ export function hydrateMealPlan(
         const sourceKey = normalizeIngredient(source)
         const targetKey = normalizeIngredient(target)
         const availableSource = availableIngredients.get(sourceKey)
-        if (
-          !sourceKey ||
-          !targetKey ||
-          !availableSource ||
-          !ingredients.some((ingredient) => normalizeIngredient(ingredient) === targetKey) ||
-          aliasByTarget.has(targetKey) ||
-          usedSources.has(sourceKey)
-        ) {
+        let reason = ""
+        if (!sourceKey) reason = "available ingredient is blank"
+        else if (!targetKey) reason = "definition ingredient is blank"
+        else if (!availableSource) {
+          reason = "source is not an available inventory, pantry, or easy-buy entry"
+          const direct = availableIngredients.get(targetKey)
+          if (
+            direct &&
+            safeHint(direct) &&
+            ingredients.some((ingredient) => normalizeIngredient(ingredient) === targetKey)
+          ) {
+            reason += `; target is already available as ${JSON.stringify(direct)}; remove the alias`
+          } else {
+            const matches = [
+              ...new Set(
+                availableIngredientNames.filter((name) => {
+                  if (!safeHint(name) || unavailableIngredients.has(normalizeIngredient(name))) return false
+                  const parts = /^([^()]+)\s+\(([^()]+)\)$/.exec(name)
+                  return parts && [parts[1], parts[2]].some((part) => normalizeIngredient(part) === sourceKey)
+                }),
+              ),
+            ]
+            if (matches.length === 1)
+              reason += `; available entry ${JSON.stringify(matches[0])} may be used in full if it is the same ingredient`
+          }
+        } else if (!ingredients.some((ingredient) => normalizeIngredient(ingredient) === targetKey))
+          reason = "target is not a required ingredient or selected permitted choice"
+        else if (aliasByTarget.has(targetKey)) reason = "target is already mapped by another alias"
+        else if (usedSources.has(sourceKey)) reason = "source is already used by another alias"
+        if (reason) {
           failures.push({
             code: "invalid_ingredient_alias",
             day,
             slot: slotId,
-            detail: `ingredient alias "${source}" → "${target}" cannot resolve this meal`,
+            detail: `ingredient alias ${JSON.stringify(source)} → ${JSON.stringify(target)}: ${reason}`,
           })
           continue
         }
+        if (availableSource === undefined) continue
         aliasByTarget.set(targetKey, availableSource)
         usedSources.add(sourceKey)
       }

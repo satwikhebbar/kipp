@@ -303,8 +303,18 @@ function selectionFromWire(
         ]),
       )
     : undefined
-  if (ingredientAliasesUsed && Object.keys(aliases ?? {}).length !== ingredientAliasesUsed.length)
-    throw new ToolHandlerError("duplicate ingredient alias in meal-plan tool input", "invalid-state")
+  if (ingredientAliasesUsed && Object.keys(aliases ?? {}).length !== ingredientAliasesUsed.length) {
+    const seen = new Set<string>()
+    const duplicate = ingredientAliasesUsed.find(({ availableIngredient }) => {
+      if (seen.has(availableIngredient)) return true
+      seen.add(availableIngredient)
+      return false
+    })
+    throw new ToolHandlerError(
+      `duplicate availableIngredient ${JSON.stringify(duplicate?.availableIngredient)} in meal-plan tool input`,
+      "invalid-state",
+    )
+  }
   return { ...selectionWithoutAliases, ...(aliases === undefined ? {} : { ingredientAliasesUsed: aliases }) }
 }
 
