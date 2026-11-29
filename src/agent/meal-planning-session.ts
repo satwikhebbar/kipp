@@ -1,4 +1,5 @@
 import type {
+  ClarificationExchange,
   EasyBuyClassification,
   EasyBuyClassifier,
   FeedbackCheck,
@@ -173,7 +174,7 @@ export async function runMealPlanningAgentSession(
     // plan that already fails them is blocked regardless.
     if (!classifier || !selection.candidate || !selection.evaluation.pass) return selection
     const packedMeals = packedMealChecks(selection, context)
-    const persistentPolicies = persistentPolicyChecks(selection, context)
+    const persistentPolicies = persistentPolicyChecks(selection, context, clarificationExchanges)
     const feedbackChecks = authoritativeFeedbackChecks(selection, context, clarificationExchanges)
     if (
       selection.candidate.easyBuys.length === 0 &&
@@ -516,6 +517,7 @@ function packedMealChecks(selection: MealPlanSelectionEvaluation, context: MealP
 function persistentPolicyChecks(
   selection: MealPlanSelectionEvaluation,
   context: MealPlanContext,
+  clarificationExchanges: readonly ClarificationExchange[],
 ): PersistentPolicyCheck[] {
   if (!selection.candidate) return []
   const candidate = selection.candidate
@@ -552,6 +554,7 @@ function persistentPolicyChecks(
         value: policy.value,
         outcome: outcome.outcome,
         rationale: outcome.rationale,
+        clarificationExchanges,
         easyBuys: candidate.easyBuys,
         weeklyInventory: context.weeklyInventory,
         planCells: currentWeekPlanCells,
@@ -562,11 +565,9 @@ function persistentPolicyChecks(
 }
 
 /** Collects only answered, accepted clarification calls from the persisted session transcript. */
-function acceptedClarificationExchanges(
-  messages: readonly ToolConversationMessage[],
-): { question: string; answer: string }[] {
+function acceptedClarificationExchanges(messages: readonly ToolConversationMessage[]): ClarificationExchange[] {
   const calls = new Map<string, string>()
-  const exchanges: { question: string; answer: string }[] = []
+  const exchanges: ClarificationExchange[] = []
   let acceptedQuestion: string | undefined
   for (const message of messages) {
     if (message.role === "assistant" && "toolCalls" in message) {
@@ -591,7 +592,7 @@ function acceptedClarificationExchanges(
 function authoritativeFeedbackChecks(
   selection: MealPlanSelectionEvaluation,
   context: MealPlanContext,
-  clarificationExchanges: readonly { question: string; answer: string }[],
+  clarificationExchanges: readonly ClarificationExchange[],
 ): FeedbackCheck[] {
   const candidate = selection.candidate
   const beforePlan = context.feedbackReferencePlan ?? context.recentPlan

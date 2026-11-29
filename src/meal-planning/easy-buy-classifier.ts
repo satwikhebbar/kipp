@@ -52,6 +52,12 @@ export interface PackedMealClassification {
   detail: string
 }
 
+/** A parent reply to a clarification the planning session accepted. */
+export interface ClarificationExchange {
+  question: string
+  answer: string
+}
+
 /** A persistent outcome claim and the complete hydrated plan evidence used to judge it. */
 export interface PersistentPolicyCheck {
   policyId: string
@@ -59,6 +65,7 @@ export interface PersistentPolicyCheck {
   value: string
   outcome: "satisfied" | "trade-off"
   rationale: string
+  clarificationExchanges?: readonly ClarificationExchange[]
   easyBuys: readonly string[]
   weeklyInventory: WeeklyInventory
   priorWeekPlanCells: readonly {
@@ -136,7 +143,7 @@ export interface FeedbackPlanCell {
 export interface FeedbackCheck {
   feedbackId: string
   text: string
-  clarificationExchanges?: readonly { question: string; answer: string }[]
+  clarificationExchanges?: readonly ClarificationExchange[]
   scope: { day?: string; slot?: string }
   changes: readonly FeedbackPlanChange[]
   citedOutcomes: readonly FeedbackCitedOutcome[]
@@ -168,6 +175,8 @@ export interface EasyBuyClassifier {
 
 const ZERO_USAGE: DecisionUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
 const NO_SPECIFIC_EVIDENCE = "no_specific_evidence"
+const POLICY_CLARIFICATION_GUIDANCE =
+  "Treat clarificationExchanges as parent-provided context. Use only facts that clearly apply to this policy and the relevant planned meal or scope, including later corrections. Keep these facts separate from the selected meal definition's packing facts. An unrelated or inconclusive reply leaves the evidence gap open."
 
 /** Builds question-local options backed by the exact hydrated plan and comparison baseline. */
 function policyEvidenceOptions(policy: PersistentPolicyCheck, index: number): ReadonlyMap<string, PolicyEvidence> {
@@ -345,6 +354,7 @@ export function createEasyBuyClassifier(
           policy: policy.value,
           recordedOutcome: policy.outcome,
           rationale: policy.rationale,
+          clarificationExchanges: policy.clarificationExchanges ?? [],
           easyBuys: policy.easyBuys,
           weeklyInventory: policy.weeklyInventory,
           priorWeekPlanCells: policy.priorWeekPlanCells,
@@ -352,17 +362,17 @@ export function createEasyBuyClassifier(
         }
         questions[questionId] = {
           type: "noul",
-          instructions: `Use policyEvidence.${questionId} from the shared state. Does the hydrated plan support the recorded claim for this policy? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Respect qualifiers such as usually and stated exceptions. When comparing a repeated snack, match the same weekday and slot. Use an intermediate probability when facts are missing, the policy is ambiguous, or the rationale is the only support.`,
+          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Does the evidence support the recorded claim for this policy? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Respect qualifiers such as usually and stated exceptions. When comparing a repeated snack, match the same weekday and slot. Use an intermediate probability when facts are missing, the policy is ambiguous, or the rationale is the only support.`,
           criteria: {
-            true: "The hydrated plan evidence supports the recorded outcome and rationale for this persistent policy.",
+            true: "The hydrated plan and any applicable clarification support the recorded outcome and rationale for this persistent policy.",
             false:
-              "The hydrated plan contains evidence that contradicts the recorded outcome or rationale under this policy.",
+              "The hydrated plan or an applicable clarification contains evidence that contradicts the recorded outcome or rationale under this policy.",
           },
         }
         const options = policyEvidenceOptions(policy, index)
         questions[`persistent_policy_evidence_${index}`] = {
           type: "choice",
-          instructions: `Use policyEvidence.${questionId} from the shared state. Which single option explains why the evidence contradicts this claim or why the facts are insufficient to judge it? Choose a fact only if it contradicts this outcome or rationale under the exact policy, respecting qualifiers, exceptions, and truthful trade-offs. Choose a gap only if the missing fact prevents judging the claim. For a supported claim or no relevant listed option, choose no_specific_evidence.`,
+          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Which single option explains why the evidence contradicts this claim or why the facts are insufficient to judge it? Choose a fact only if it contradicts this outcome or rationale under the exact policy, respecting qualifiers, exceptions, and truthful trade-offs. Choose a gap only if the fact is still missing after considering applicable clarifications and prevents judging the claim. For a supported claim or no relevant listed option, choose no_specific_evidence.`,
           criteria: {
             [NO_SPECIFIC_EVIDENCE]: "No listed fact contradicts the claim and no listed gap explains uncertainty.",
             ...Object.fromEntries(
