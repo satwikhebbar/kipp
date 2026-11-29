@@ -831,9 +831,35 @@ const SEED_CUSTOM_POLICIES: CustomPolicy[] = [
     label: "Friday cheat day",
     scope: "persistent",
     value:
-      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+      "The household may plan one special treat on Friday (e.g., a sweeter breakfast, a richer dish, or a dessert). The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
   },
 ]
+
+const LEGACY_CHEAT_DAY_POLICY: CustomPolicy = {
+  id: "cheat-day",
+  label: "Friday cheat day",
+  scope: "persistent",
+  value:
+    "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+}
+
+/** Replaces only the exact seeded Friday policy that carried the retired health default. */
+function upgradeLegacyCheatDayPolicy(policies: CustomPolicy[]): CustomPolicy[] {
+  const seeded = SEED_CUSTOM_POLICIES.find((policy) => policy.id === "cheat-day")
+  if (!seeded) return policies
+  const index = policies.findIndex((policy) => policy.id === LEGACY_CHEAT_DAY_POLICY.id)
+  if (index < 0) return policies
+  const current = policies[index]
+  if (
+    current.label !== LEGACY_CHEAT_DAY_POLICY.label ||
+    current.scope !== LEGACY_CHEAT_DAY_POLICY.scope ||
+    current.value !== LEGACY_CHEAT_DAY_POLICY.value
+  )
+    return policies
+  const upgraded = [...policies]
+  upgraded[index] = seeded
+  return upgraded
+}
 
 const D1_NOW_ISO = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
@@ -1241,16 +1267,25 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
         if (!row) throw new Error("meal profile unavailable")
         const profile = parseJson<MealProfile>(String(row.profile_json), SEED_PROFILE)
         const upgradedProfile = upgradeLegacyHalfDaySnackDefinitions(profile)
+        const customPolicies = parseJson<CustomPolicy[]>(String(row.custom_policies_json), [])
+        const upgradedCustomPolicies = upgradeLegacyCheatDayPolicy(customPolicies)
         const schedule = parseJson<MealSchedule>(String(row.schedule_json), SEED_SCHEDULE)
         const upgradedSchedule = upgradeLegacyMealSchedule(schedule)
         const version = Number(row.version)
-        if (upgradedProfile !== profile || upgradedSchedule !== schedule) {
+        if (upgradedProfile !== profile || upgradedSchedule !== schedule || upgradedCustomPolicies !== customPolicies) {
           const hydrated = await db
             .prepare(
-              `UPDATE meal_profile SET profile_json = ?, schedule_json = ?, version = version + 1, updated_at = ?
+              `UPDATE meal_profile SET profile_json = ?, custom_policies_json = ?, schedule_json = ?, version = version + 1, updated_at = ?
                WHERE chat_id = ? AND version = ?`,
             )
-            .bind(JSON.stringify(upgradedProfile), JSON.stringify(upgradedSchedule), now, chatId, version)
+            .bind(
+              JSON.stringify(upgradedProfile),
+              JSON.stringify(upgradedCustomPolicies),
+              JSON.stringify(upgradedSchedule),
+              now,
+              chatId,
+              version,
+            )
             .run()
           if (Number(hydrated.meta.changes) !== 1) continue
         }
@@ -1275,13 +1310,20 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
         return {
           chatId: String(row.chat_id),
           profile: upgradedProfile,
-          customPolicies: parseJson<CustomPolicy[]>(String(row.custom_policies_json), []),
+          customPolicies: upgradedCustomPolicies,
           schedule: upgradedSchedule,
           location: parseJson<StoredLocation | null>(String(row.location_json), null),
-          configurationVersion: version + (upgradedProfile !== profile || upgradedSchedule !== schedule ? 1 : 0),
+          configurationVersion:
+            version +
+            (upgradedProfile !== profile || upgradedSchedule !== schedule || upgradedCustomPolicies !== customPolicies
+              ? 1
+              : 0),
           interactionGeneration: Number(row.interaction_generation),
           createdAt: String(row.created_at),
-          updatedAt: upgradedProfile !== profile || upgradedSchedule !== schedule ? now : String(row.updated_at),
+          updatedAt:
+            upgradedProfile !== profile || upgradedSchedule !== schedule || upgradedCustomPolicies !== customPolicies
+              ? now
+              : String(row.updated_at),
         }
       }
       throw new Error("meal profile hydration conflict")
@@ -2400,6 +2442,7 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
         existing.configurationVersion ??= 1
         const upgradedProfile = upgradeLegacyHalfDaySnackDefinitions(existing.profile)
         const upgradedSchedule = upgradeLegacyMealSchedule(existing.schedule)
+        const upgradedCustomPolicies = upgradeLegacyCheatDayPolicy(existing.customPolicies)
         let hydrated = false
         if (upgradedProfile !== existing.profile) {
           existing.profile = upgradedProfile
@@ -2407,6 +2450,10 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
         }
         if (upgradedSchedule !== existing.schedule) {
           existing.schedule = upgradedSchedule
+          hydrated = true
+        }
+        if (upgradedCustomPolicies !== existing.customPolicies) {
+          existing.customPolicies = upgradedCustomPolicies
           hydrated = true
         }
         if (hydrated) {
@@ -2425,9 +2472,9 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
       const now = nowIso()
       const profile: StoredMealProfile = {
         chatId,
-        profile: SEED_PROFILE,
+        profile: upgradeLegacyHalfDaySnackDefinitions(SEED_PROFILE),
         customPolicies: SEED_CUSTOM_POLICIES,
-        schedule: SEED_SCHEDULE,
+        schedule: upgradeLegacyMealSchedule(SEED_SCHEDULE),
         location: null,
         configurationVersion: 1,
         interactionGeneration: 0,

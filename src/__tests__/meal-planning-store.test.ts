@@ -96,6 +96,50 @@ async function createPlan(store: MealPlanningStore, input: CreateActivePlanInput
 }
 
 describe("createInMemoryMealPlanningStore", () => {
+  it.each(["in-memory", "D1"] as const)("upgrades only the untouched legacy Friday policy (%s)", async (backend) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const initial = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = 3 WHERE chat_id = ?").run(
+        JSON.stringify(
+          initial.customPolicies.map((policy) =>
+            policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+          ),
+        ),
+        CHAT,
+      )
+    } else {
+      initial.customPolicies = initial.customPolicies.map((policy) =>
+        policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+      )
+      initial.configurationVersion = 3
+    }
+    const legacy = await store.loadOrCreateProfile(CHAT)
+    expect(legacy.configurationVersion).toBe(4)
+    expect(legacy.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toContain(
+      "The household may plan one special treat on Friday",
+    )
+    expect((await store.loadOrCreateProfile(CHAT)).configurationVersion).toBe(4)
+
+    const customized = await store.loadOrCreateProfile(CHAT)
+    customized.customPolicies = customized.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: "Keep my Friday rule" } : policy,
+    )
+    customized.configurationVersion = 5
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = 5 WHERE chat_id = ?").run(
+        JSON.stringify(customized.customPolicies),
+        CHAT,
+      )
+    }
+    const kept = await store.loadOrCreateProfile(CHAT)
+    expect(kept.configurationVersion).toBe(5)
+    expect(kept.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toBe("Keep my Friday rule")
+  })
+
   it("upgrades legacy built-in cooked snacks to the explicit half-day capability", () => {
     const legacy = {
       ...SEED_PROFILE,
@@ -954,7 +998,11 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
         return {
           bind(...values: Array<string | number | null>) {
             const statement = prepared.bind(...values)
-            if (!sql.includes("version = version + 1") || !sql.includes("SET profile_json = ?, schedule_json = ?"))
+            if (
+              !sql.includes("version = version + 1") ||
+              !sql.includes("SET profile_json = ?, custom_policies_json = ?, schedule_json = ?") ||
+              sql.includes("AND NOT EXISTS")
+            )
               return statement
             return {
               ...statement,
@@ -997,11 +1045,14 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
       ...concurrentBase.profile,
       dietaryExclusions: [...concurrentBase.profile.dietaryExclusions, "sesame"],
     }
+    const winningPolicies = concurrentBase.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: "Keep the concurrent Friday preference" } : policy,
+    )
     const saved = await store.saveMealProfileConfiguration({
       chatId: CHAT,
       expectedVersion: concurrentBase.configurationVersion,
       profile: winningProfile,
-      customPolicies: concurrentBase.customPolicies,
+      customPolicies: winningPolicies,
       schedule: concurrentBase.schedule,
       location: { country: "India", city: "Bengaluru" },
     })
@@ -1009,6 +1060,9 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
     releaseHydration()
     const hydratedCaller = await delayedHydration
     expect(hydratedCaller.profile.dietaryExclusions).toContain("sesame")
+    expect(hydratedCaller.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toBe(
+      "Keep the concurrent Friday preference",
+    )
     expect(hydratedCaller.location).toEqual({ country: "India", city: "Bengaluru" })
     expect(hydratedCaller.configurationVersion).toBe(concurrentBase.configurationVersion + 1)
     const persisted = JSON.parse(

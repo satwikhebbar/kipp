@@ -202,7 +202,7 @@ export function createEasyBuyClassifier(
         questions[`persistent_policy_${index}`] = {
           type: "noul",
           instructions: {
-            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Judge the claim against the policy text, rationale, and both current and prior-week plan evidence. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
+            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? Assess it only against requirements stated in the supplied policy text; do not add general health expectations or requirements from outside that text. For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Use the rationale and current and prior-week plan evidence as evidence, not as extra policy requirements. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
             policyId: policy.policyId,
             policy: policy.value,
             recordedOutcome: policy.outcome,

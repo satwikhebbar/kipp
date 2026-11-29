@@ -51,7 +51,7 @@
       <article class="card"><h3>Household repertoire</h3><p>Preferred cuisines and dish families, slot-specific familiar dishes, useful formats, wasteful or disliked formats, substitutions, and repeat tolerance.</p></article>
       <article class="card"><h3>School-day schedule</h3><p>School days, holidays, half days, break durations, meal-slot purpose, packing requirements, and optional school no-go guidance.</p></article>
       <article class="card"><h3>Preparation capacity</h3><p>The real before-school workload, meals normally cooked fresh, dry snack defaults, prior-night prep tolerance, equipment gaps, and packing constraints.</p></article>
-      <article class="card"><h3>Nutrition and variety</h3><p>Health defaults, a cheat day, optional household targets, weekly balance, and the desired variety of dishes and ingredients.</p></article>
+      <article class="card"><h3>Nutrition and variety</h3><p>Optional household targets, a Friday special treat, weekly balance, and the desired variety of dishes and ingredients.</p></article>
       <article class="card"><h3>Ingredients and procurement</h3><p>Stable pantry baseline, weekly perishables and urgency, shortages, a no-shopping default, quick-commerce assumptions, household city and country.</p></article>
     </div>
     <h3>History and feedback</h3><p>Recent active plans are first-order workflow records used for cross-week variety. Household repertoire is workflow-managed from active plans and later explicit learning. Meal feedback is transactional: it drives the present revision but does not become permanent context without an explicit promotion step.</p>
@@ -69,7 +69,7 @@
       <tr><td><code>planPeriod</code></td><td>Start date, end date, IANA timezone</td><td>Required for every plan and relative-date handling.</td></tr>
       <tr><td><code>morningCookingBudgetMinutes</code></td><td>Optional number</td><td>Combined before-school work, not isolated recipe durations.</td></tr>
       <tr><td><code>priorNightPrepAllowed</code></td><td>Boolean</td><td>False until confirmed.</td></tr>
-      <tr><td><code>healthPlan</code></td><td>Health focus and cheat day</td><td>Health-focused baseline and one enabled cheat day.</td></tr>
+      <tr><td><code>healthPlan</code></td><td>Configured nutrition goals and Friday treat</td><td>Nutrition goals apply when configured; Friday may include one special treat.</td></tr>
       <tr><td><code>pantryBaseline</code></td><td>String array</td><td>Stable grains, pulses, flour, spices, oils, and staples.</td></tr>
       <tr><td><code>weeklyInventory</code></td><td>Current-week ingredients and notes</td><td>Typed input, including device dictation; captures perishables and urgency.</td></tr>
       <tr><td><code>weeklyExceptions</code></td><td>Structured exceptions plus free-text note</td><td>Holidays, capacity changes, occasions, and a weekly focus.</td></tr>
@@ -93,7 +93,7 @@ weeklyExceptions: kind, optional day/meal slots, free-text instruction</pre>
     <ul>
       <li>Never violate dietary, allergy, or vegetarian constraints. School policies are guidance: follow them where practical, otherwise label the least-bad feasible trade-off.</li>
       <li>Favor available, perishable ingredients. Easy-buy additions must be few, clearly labelled, and judged as standard grocery items or seasonally available in the given city and country.</li>
-      <li>Apply health goals as best effort, with one intentional cheat day.</li>
+      <li>Apply configured nutrition goals and allow one optional Friday special treat.</li>
       <li>Keep packed foods dry by default. Snacks should be pre-prepared or quick, dry items; a substantial cooked snack must be genuinely quick and fit the morning budget.</li>
       <li>Treat school lunch and home lunch as fresh cooked. Breakfast is preferably fresh when capacity permits. Assess the combined before-school workload, not each recipe alone.</li>
       <li>Suggest no more than two meals requiring prior-night prep on any day.</li>

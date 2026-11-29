@@ -1782,7 +1782,7 @@ describe("bounded meal-planning agent session", () => {
     ]) {
       expect(MEAL_PLANNING_AGENT_PROMPT, `${id} must not be hardcoded`).not.toContain(id)
     }
-    expect(MEAL_PLANNING_AGENT_PROMPT).toContain("Plans default to healthy, nutritious meals")
+    expect(MEAL_PLANNING_AGENT_PROMPT).toContain("do not apply a general health preference")
   })
 
   it("uses the authoritative context inventory rather than a terminal echo", async () => {
