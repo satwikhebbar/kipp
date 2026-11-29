@@ -374,7 +374,10 @@ function stubNetwork(deepseekResponses: unknown[], decisionsCost: number | null 
 /** Deterministic `crypto.randomUUID` sequence so prompts can reference the generated interaction ids. */
 function stubUuidSequence() {
   let nextId = 0
-  vi.stubGlobal("crypto", { randomUUID: () => `uuid-${++nextId}` })
+  vi.stubGlobal("crypto", {
+    randomUUID: () => `uuid-${++nextId}`,
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  })
 }
 
 function fakeRouter() {
@@ -420,10 +423,10 @@ function createMemoizingStep(events: MealPlanningLiveEvent[], endTime: number) {
   }
 }
 
-function mealEvent(invokedAtMs: number, requestText = ""): WorkflowEvent<MealPlanningWorkflowParams> {
+function mealEvent(invokedAtMs: number, requestText = "", userId?: string): WorkflowEvent<MealPlanningWorkflowParams> {
   return {
     instanceId: "wf-meal-1",
-    payload: { chatId: CHAT, telegramMessageId: 10, requestText, invokedAtMs },
+    payload: { chatId: CHAT, telegramMessageId: 10, requestText, invokedAtMs, ...(userId ? { userId } : {}) },
   } as unknown as WorkflowEvent<MealPlanningWorkflowParams>
 }
 
@@ -3180,6 +3183,7 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
     const store = createMealPlanningStore(d1)
     expect(await store.activePlan(CHAT)).toBeNull()
     expect(telegramMessages.some((message) => message.text.includes("couldn't complete the meal plan"))).toBe(true)
+    expect(telegramMessages.at(-1)?.replyMarkup).toBeUndefined()
     expect(step.do.mock.calls.map(([name]) => name)).toContain(
       "meal-planning-notify-initial-session-incomplete-missing-required-handoff",
     )
@@ -3195,13 +3199,41 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
     const responses = Array.from({ length: 8 }, () => deepseekResponse([{ name: "unknown_tool", input: {} }]))
     const { telegramMessages } = stubNetwork(responses)
 
-    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), mealEvent(invokedAtMs), step as never)
+    const event = mealEvent(invokedAtMs, "", "42")
+    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), event, step as never)
 
     expect(await createMealPlanningStore(d1).activePlan(CHAT)).toBeNull()
     expect(telegramMessages.some((message) => message.text.includes("within the available attempts"))).toBe(true)
+    expect(telegramMessages.at(-1)?.replyMarkup).toEqual({
+      inline_keyboard: [[{ text: "Retry", callback_data: expect.stringMatching(/^mr:[0-9a-f-]{36}$/) }]],
+    })
     expect(step.do.mock.calls.map(([name]) => name)).toContain(
       "meal-planning-notify-initial-session-incomplete-provider-turn-limit",
     )
+  })
+
+  it.each(["offered", "storage failure", "delivery failure"])("handles tool-call exhaustion with %s", async (mode) => {
+    vi.useFakeTimers()
+    const invokedAtMs = Date.parse("2026-09-09T03:30:00.000Z")
+    vi.setSystemTime(invokedAtMs)
+    const { d1 } = createClockedD1TestDb()
+    const { namespace } = fakeRouter()
+    const event = mealEvent(invokedAtMs, "", "42")
+    const step = createFakeStep([], Date.parse(resolvePlanningWeek(invokedAtMs, TZ).weekEnd))
+    step.do.mockImplementation(async (name, fn) => {
+      if (mode === "storage failure" && name === "meal-retry-arm-offer") throw new Error("D1 unavailable")
+      if (mode === "delivery failure" && name === "meal-planning-notify-initial-session-incomplete-tool-call-limit")
+        throw new Error("Telegram unavailable")
+      return fn()
+    })
+    const calls = Array.from({ length: 13 }, () => ({ name: "unknown_tool", input: {} }))
+    const { telegramMessages } = stubNetwork([deepseekResponse(calls)])
+    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), event, step as never)
+    expect(telegramMessages.at(-1)?.text).toContain("within the available attempts")
+    expect(Boolean(telegramMessages.at(-1)?.replyMarkup)).toBe(mode === "offered")
+    const store = createMealPlanningStore(d1)
+    expect(await store.activePlan(CHAT)).toBeNull()
+    expect(await store.activePlanGeneration(CHAT)).toBeNull()
   })
 
   it("logs the session failure category when the agent fails", async () => {
@@ -3422,10 +3454,12 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
     const step = createFakeStep(events, Date.parse(week.weekEnd))
     const { telegramMessages } = stubNetwork(Array.from({ length: 10 }, () => clarifyResponse("Please clarify.")))
 
-    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), mealEvent(invokedAtMs), step as never)
+    const event = mealEvent(invokedAtMs, "", "42")
+    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), event, step as never)
 
     expect(telegramMessages.at(-1)?.text).toContain("attempts")
     expect(telegramMessages.at(-1)?.text).not.toContain("technical problem")
+    expect(telegramMessages.at(-1)?.replyMarkup).toMatchObject({ inline_keyboard: [[{ text: "Retry" }]] })
     expect(step.do).toHaveBeenCalledWith("meal-planning-notify-initial-session-exhausted", expect.any(Function))
   })
 

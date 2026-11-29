@@ -1,5 +1,5 @@
 import { CALENDAR_HELP } from "../calendar/messages"
-import { startEditWorkflow } from "../core/edit-workflow"
+import { deterministicWorkflowId, startDeterministicWorkflow, startEditWorkflow } from "../core/edit-workflow"
 import { createIdeaIngest } from "../core/idea-ingest"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { CALENDAR_INVITE_CALLBACK_PREFIX, calendarInviteEventType, type Env, INTERACTION_KIND } from "../core/types"
@@ -8,7 +8,10 @@ import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integration
 import { createIdeaManager, parseIdeaId } from "../linkedin/ideas/manager"
 import { MEAL_HELP, MEAL_PLAN_ENDED, MEAL_PLAN_GENERATING, MEAL_STALE_PLAN } from "../meal-planning/messages"
 import { createSettingsLaunchReference } from "../meal-planning/mini-app-auth"
+import { MEAL_RETRY_CALLBACK_PREFIX } from "../meal-planning/retry-store"
 import { createMealPlanningStore } from "../meal-planning/store"
+import { handleTelegramMealRetry } from "../meal-planning/telegram-retry"
+import type { MealPlanningWorkflowParams } from "../meal-planning/workflow"
 import { firstNoteUrl } from "../notes/links"
 import type { NotesWorkflowParams } from "../notes/types"
 import { logRuntime } from "../runtime/logging"
@@ -16,6 +19,7 @@ import { userFacingFailureMessage } from "../runtime/user-failures"
 
 const LABEL_TRUNCATE_LENGTH = 80
 const ASCII_SPACE_CODE_POINT = 32
+const MILLISECONDS_PER_SECOND = 1_000
 const UNKNOWN_COMMAND_MESSAGE =
   "Unknown command. Use /add <text>, /generate [idea id], /note <thoughts>, /calendar <request>, /mealplan <request>, /mealsettings, or tap inline buttons."
 
@@ -38,6 +42,7 @@ interface TelegramUser {
 
 interface TelegramMessage {
   message_id: number
+  date: number
   from?: TelegramUser
   chat: { id: number; type: string }
   text?: string
@@ -161,6 +166,7 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
   if (update.callback_query) {
     const cq = update.callback_query
     if (!verifyUser(env, cq.from.id)) return new Response("Forbidden", { status: 403 })
+    if (cq.data?.startsWith(MEAL_RETRY_CALLBACK_PREFIX)) return handleTelegramMealRetry(env, cq)
 
     try {
       const tg = createTelegramClient(env.TELEGRAM_BOT_TOKEN)
@@ -321,16 +327,17 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
         await tg.sendMessage(msg.chat.id, "Meal planning is not configured yet.")
         return new Response("OK")
       }
-      await env.MEAL_PLANNING_WORKFLOW.create({
-        params: {
-          chatId: String(msg.chat.id),
-          requestText: command.argument,
-          telegramMessageId: msg.message_id,
-          // The webhook's clock anchors week resolution; replays must be deterministic.
-          invokedAtMs: Date.now(),
-        },
-      })
-      await tg.sendMessage(msg.chat.id, "Planning that now.")
+      if (!Number.isInteger(msg.date) || !Number.isInteger(updateId))
+        return new Response("invalid update", { status: 400 })
+      const id = await deterministicWorkflowId("meal-command", `${msg.chat.id}:${msg.message_id}`)
+      await startDeterministicWorkflow(env.MEAL_PLANNING_WORKFLOW, id, {
+        chatId: String(msg.chat.id),
+        userId: String(msg.from.id),
+        requestText: command.argument,
+        telegramMessageId: msg.message_id,
+        telegramUpdateId: updateId,
+        invokedAtMs: msg.date * MILLISECONDS_PER_SECOND,
+      } satisfies MealPlanningWorkflowParams)
       return new Response("OK")
     }
 
