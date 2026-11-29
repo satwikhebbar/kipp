@@ -21,18 +21,17 @@ export async function handleTelegramMealRetry(
   if (!query.message) return new Response("OK")
   const chatId = String(query.message.chat.id)
   const send = (message: string) =>
-    telegram
-      .sendMessage(chatId, message, {
-        signal: AbortSignal.timeout(TELEGRAM_NOTIFY_TIMEOUT_MS),
-      })
-      .catch(() => {})
+    telegram.sendMessage(chatId, message, {
+      signal: AbortSignal.timeout(TELEGRAM_NOTIFY_TIMEOUT_MS),
+    })
+  const sendUnavailableBestEffort = () => send(MEAL_RETRY_UNAVAILABLE).catch(() => {})
   const token = query.data?.slice(MEAL_RETRY_CALLBACK_PREFIX.length) ?? ""
-  if (!UUID.test(token)) {
-    await send(mealRetryNotice("stale"))
-    return new Response("OK")
-  }
 
   try {
+    if (!UUID.test(token)) {
+      await send(mealRetryNotice("stale"))
+      return new Response("OK")
+    }
     if (!env.MEAL_PLANNING_DB || !env.MEAL_PLANNING_WORKFLOW) throw new Error("Meal retry unavailable")
     const store = createMealPlanningStore(env.MEAL_PLANNING_DB)
     const workflowId = await deterministicWorkflowId("meal-retry", token)
@@ -62,7 +61,7 @@ export async function handleTelegramMealRetry(
     return new Response("OK")
   } catch {
     logRuntime(env, { event: "meal-retry-delivery", outcome: "failed", failureCategory: "transport" })
-    await send(MEAL_RETRY_UNAVAILABLE)
+    await sendUnavailableBestEffort()
     return new Response("Retry meal planning delivery", { status: 503 })
   }
 }

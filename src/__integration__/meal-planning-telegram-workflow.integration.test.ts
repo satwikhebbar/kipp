@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vitest"
 import { workflowTimeoutError } from "../__tests__/fixtures/workflow-timeout"
 import { mealPlanSelectionCandidateToWire, mealPlanSelectionPatchToWire } from "../agent/meal-planning"
+import { deterministicWorkflowId } from "../core/edit-workflow"
 import type { Env } from "../core/types"
 import { startFeedbackBatch } from "../meal-planning/mini-app-routes"
 import type { MealCell, MealPlanCandidate, MealPlanSelectionCandidate } from "../meal-planning/types"
@@ -502,6 +503,66 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(wf.created).toHaveLength(3)
   })
 
+  it.each(["offer storage", "button delivery"])("gives /mealplan guidance when %s fails", async (failure) => {
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    const step = liveStep()
+    if (failure === "offer storage") {
+      step.do.mockImplementation(async (name, fn) => {
+        if (name === "meal-retry-arm-offer") throw new Error("D1 unavailable")
+        return fn()
+      })
+    } else {
+      const baseFetch = network.fetch
+      let failed = false
+      vitest.stubGlobal(
+        "fetch",
+        vitest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+          const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string }
+          if (!failed && url.includes("/sendMessage") && body.text?.includes("You can retry the same request.")) {
+            failed = true
+            return new Response("Telegram unavailable", { status: 503 })
+          }
+          return baseFetch(input, init)
+        }),
+      )
+    }
+    await startedWorkflowRun(wf, env, step).run
+    const fallback = await waitForMessageText(network, "Run /mealplan with the same request")
+    expect(network.getState().telegramMessages[fallback].replyMarkup).toBeUndefined()
+  })
+
+  it("returns 503 when meal command startup fails without an existing workflow", async () => {
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    wf.create.mockRejectedValueOnce(new Error("workflow service unavailable"))
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+
+    const response = await handleTelegramWebhook(message("/mealplan this week"), env)
+
+    expect(response.status).toBe(503)
+    await waitForMessageText(network, "meal-planning agent encountered a technical problem")
+    expect(wf.created).toHaveLength(0)
+  })
+
+  it("keeps meal command startup at 200 when a lost create response finds the existing instance", async () => {
+    const { env } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    const id = await deterministicWorkflowId("meal-command", "100:1")
+    wf.setStatus(id, "running")
+    wf.create.mockRejectedValueOnce(new Error("create response lost"))
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+
+    const response = await handleTelegramWebhook(message("/mealplan this week"), env)
+
+    expect(response.status).toBe(200)
+    expect(wf.created).toHaveLength(0)
+  })
+
   it("keeps a newer offer current when an older same-second Telegram command is redelivered", async () => {
     const { env, db, network } = runtimeEnv({})
     const wf = mealWorkflowBinding()
@@ -571,6 +632,43 @@ describe("agent-centered meal-planning Telegram integration", () => {
     await waitForMessageText(network, "That planning week has closed", notice)
     expect(wf.created).toHaveLength(2)
     expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("retries a stored used outcome notice after Telegram rejects the first send", async () => {
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+
+    await handleTelegramWebhook(callback(token), env)
+    queueInitialPlan(seedCandidate())
+    await startedWorkflowRun(wf, env).run
+    const created = wf.created.length
+    const originalFetch = network.fetch
+    let failedNotice = false
+    vitest.stubGlobal(
+      "fetch",
+      vitest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string }
+        if (!failedNotice && url.includes("/sendMessage") && body.text?.includes("already been used")) {
+          failedNotice = true
+          return new Response("Telegram unavailable", { status: 503 })
+        }
+        return originalFetch(input, init)
+      }),
+    )
+
+    const failed = await handleTelegramWebhook(callback(token, 11), env)
+    expect(failed.status).toBe(503)
+    expect(wf.created).toHaveLength(created)
+    const redelivered = await handleTelegramWebhook(callback(token, 11), env)
+    expect(redelivered.status).toBe(200)
+    await waitForMessageText(network, "already been used")
+    expect(wf.created).toHaveLength(created)
   })
 
   it.each([
@@ -693,6 +791,8 @@ describe("agent-centered meal-planning Telegram integration", () => {
     await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("settlement unavailable")
     expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("used")
     expect((await store.activePlanGeneration("100"))?.generationId).toBe(retryId)
+    db.prepare("UPDATE meal_plan_generation SET expires_at = '2026-09-08T00:00:00.000Z' WHERE chat_id = '100'").run()
+    expect(await store.activePlanGeneration("100")).toBeNull()
     const createdCount = wf.created.length
 
     await handleTelegramWebhook(callback(token, 11), env)
@@ -727,6 +827,13 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(
       (await createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database).activePlanGeneration("100"))?.generationId,
     ).toBe(retryId)
+    const row = d1Scalar(db, "SELECT token FROM meal_plan_retry WHERE chat_id = '100'")
+    await createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database).markMealRetryPlanningStarted({
+      chatId: "100",
+      sourceId: retryId,
+      token: String(row),
+      workflowId: retryId,
+    })
     wf.setStatus(retryId, "complete")
     expect((await (await wf.get(retryId)).status()).status).toBe("complete")
     const before = wf.created.length

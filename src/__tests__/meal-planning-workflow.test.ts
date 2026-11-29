@@ -3182,7 +3182,7 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
 
     const store = createMealPlanningStore(d1)
     expect(await store.activePlan(CHAT)).toBeNull()
-    expect(telegramMessages.some((message) => message.text.includes("couldn't complete the meal plan"))).toBe(true)
+    expect(telegramMessages.some((message) => message.text.includes("/mealplan with the same request"))).toBe(true)
     expect(telegramMessages.at(-1)?.replyMarkup).toBeUndefined()
     expect(step.do.mock.calls.map(([name]) => name)).toContain(
       "meal-planning-notify-initial-session-incomplete-missing-required-handoff",
@@ -3229,7 +3229,9 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
     const calls = Array.from({ length: 13 }, () => ({ name: "unknown_tool", input: {} }))
     const { telegramMessages } = stubNetwork([deepseekResponse(calls)])
     await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), event, step as never)
-    expect(telegramMessages.at(-1)?.text).toContain("within the available attempts")
+    expect(telegramMessages.at(-1)?.text).toContain(
+      mode === "offered" ? "within the available attempts" : "/mealplan with the same request",
+    )
     expect(Boolean(telegramMessages.at(-1)?.replyMarkup)).toBe(mode === "offered")
     const store = createMealPlanningStore(d1)
     expect(await store.activePlan(CHAT)).toBeNull()

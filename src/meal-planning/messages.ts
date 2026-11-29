@@ -16,6 +16,8 @@ export const MEAL_PLANNING_ATTEMPTS_EXHAUSTED = "I couldn't complete the meal pl
 export const MEAL_REVISION_ATTEMPTS_EXHAUSTED =
   "I couldn't complete the meal plan revision within the available attempts. You can tap Give feedback to try again."
 export const MEAL_RETRY_OFFER = `${MEAL_PLANNING_ATTEMPTS_EXHAUSTED} You can retry the same request.`
+export const MEAL_RETRY_RESUBMIT_NOTICE =
+  "Retry isn't available right now. Run /mealplan with the same request to try again."
 export const MEAL_RETRY_UNAVAILABLE = "I couldn't start the retry right now. You can tap Retry again shortly."
 export const MEAL_RETRY_WEEK_CLOSED = "That planning week has closed. Run /mealplan to request a new plan."
 

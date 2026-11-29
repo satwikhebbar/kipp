@@ -6,7 +6,13 @@ import { CALENDAR_INVITE_CALLBACK_PREFIX, calendarInviteEventType, type Env, INT
 import { createNotionClient, NotionError } from "../integrations/notion"
 import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integrations/telegram"
 import { createIdeaManager, parseIdeaId } from "../linkedin/ideas/manager"
-import { MEAL_HELP, MEAL_PLAN_ENDED, MEAL_PLAN_GENERATING, MEAL_STALE_PLAN } from "../meal-planning/messages"
+import {
+  MEAL_AGENT_UNAVAILABLE,
+  MEAL_HELP,
+  MEAL_PLAN_ENDED,
+  MEAL_PLAN_GENERATING,
+  MEAL_STALE_PLAN,
+} from "../meal-planning/messages"
 import { createSettingsLaunchReference } from "../meal-planning/mini-app-auth"
 import { MEAL_RETRY_CALLBACK_PREFIX } from "../meal-planning/retry-store"
 import { createMealPlanningStore } from "../meal-planning/store"
@@ -330,14 +336,20 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
       if (!Number.isInteger(msg.date) || !Number.isInteger(updateId))
         return new Response("invalid update", { status: 400 })
       const id = await deterministicWorkflowId("meal-command", `${msg.chat.id}:${msg.message_id}`)
-      await startDeterministicWorkflow(env.MEAL_PLANNING_WORKFLOW, id, {
-        chatId: String(msg.chat.id),
-        userId: String(msg.from.id),
-        requestText: command.argument,
-        telegramMessageId: msg.message_id,
-        telegramUpdateId: updateId,
-        invokedAtMs: msg.date * MILLISECONDS_PER_SECOND,
-      } satisfies MealPlanningWorkflowParams)
+      try {
+        await startDeterministicWorkflow(env.MEAL_PLANNING_WORKFLOW, id, {
+          chatId: String(msg.chat.id),
+          userId: String(msg.from.id),
+          requestText: command.argument,
+          telegramMessageId: msg.message_id,
+          telegramUpdateId: updateId,
+          invokedAtMs: msg.date * MILLISECONDS_PER_SECOND,
+        } satisfies MealPlanningWorkflowParams)
+      } catch {
+        logRuntime(env, { workflow: id, event: "meal-planning-start", outcome: "failed", failureCategory: "transport" })
+        await tg.sendMessage(msg.chat.id, MEAL_AGENT_UNAVAILABLE).catch(() => {})
+        return new Response("Retry meal planning delivery", { status: 503 })
+      }
       return new Response("OK")
     }
 

@@ -60,6 +60,7 @@ export interface MealRetryStore {
     token: string,
   ): Promise<"offered" | "week-closed" | "stale">
   claimMealRetry(input: { chatId: string; userId: string; token: string; workflowId: string }): Promise<ClaimResult>
+  markMealRetryPlanningStarted(identity: MealRetryIdentity): Promise<boolean>
   admitMealRetry(input: RetryAdmission): Promise<"admitted" | "profile-changed" | MealRetryOutcome>
   rejectMealRetry(identity: MealRetryIdentity, reason: Rejection): Promise<MealRetryOutcome>
 }
@@ -77,10 +78,11 @@ interface RetryRow {
   retry_workflow_id: string | null
   state: RetryState | null
   request_json: string | null
+  planning_started: number
 }
 
 const clearOffer = `token = NULL, owner_id = NULL, expires_at = NULL, forget_at = NULL,
-  week_end = NULL, retry_workflow_id = NULL, state = NULL, request_json = NULL`
+  week_end = NULL, retry_workflow_id = NULL, state = NULL, request_json = NULL, planning_started = 1`
 
 const leaseFromAdmission = `INSERT INTO meal_plan_generation
   (chat_id, generation_id, status, started_at, expires_at, updated_at)
@@ -154,7 +156,8 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
           week_end = ?, retry_workflow_id = NULL, state = 'offered', request_json = ?
           WHERE chat_id = ? AND generation_id = ? AND ? > ${DB_NOW}
             AND (state IS NULL OR state = 'used')
-            AND EXISTS (SELECT 1 FROM meal_plan_generation WHERE chat_id = ? AND generation_id = ? AND status = 'generating')`)
+            AND NOT EXISTS (SELECT 1 FROM meal_plan_generation WHERE chat_id = ? AND generation_id <> ?
+              AND status = 'generating' AND expires_at > ${DB_NOW})`)
           .bind(
             token,
             request.userId,
@@ -212,9 +215,8 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
           WHERE chat_id = ? AND token = ? AND owner_id = ? AND state = 'offered' AND expires_at > ${DB_NOW}`)
           .bind(workflowId, ...scope),
         db
-          .prepare(`SELECT *, state = 'used' AND generation_id = retry_workflow_id AND retry_workflow_id = ?
-          AND EXISTS (SELECT 1 FROM meal_plan_generation AS lease WHERE lease.chat_id = meal_plan_retry.chat_id
-            AND lease.generation_id = meal_plan_retry.generation_id AND lease.status = 'generating') AS reconcile
+          .prepare(`SELECT *, state = 'used' AND planning_started = 0
+          AND generation_id = retry_workflow_id AND retry_workflow_id = ? AS reconcile
           FROM meal_plan_retry WHERE chat_id = ? AND token = ? AND owner_id = ?`)
           .bind(workflowId, ...scope),
       ])
@@ -234,6 +236,18 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
       }
     },
 
+    async markMealRetryPlanningStarted(identity) {
+      const match = "chat_id = ? AND generation_id = ? AND token = ? AND retry_workflow_id = ? AND state = 'used'"
+      const params = [identity.chatId, identity.workflowId, identity.token, identity.workflowId] as const
+      const results = await db.batch<{ started: number }>([
+        db
+          .prepare(`UPDATE meal_plan_retry SET planning_started = 1 WHERE ${match} AND planning_started = 0`)
+          .bind(...params),
+        db.prepare(`SELECT planning_started = 1 AS started FROM meal_plan_retry WHERE ${match}`).bind(...params),
+      ])
+      return Boolean(results.at(-1)?.results[0]?.started)
+    },
+
     async admitMealRetry(input) {
       const writeId = admissionWriteId()
       const key = pendingKey(input.identity)
@@ -248,7 +262,8 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
         }
       >([
         db
-          .prepare(`UPDATE meal_plan_retry SET generation_id = ?, admission_write_id = ?, state = 'used', request_json = NULL
+          .prepare(`UPDATE meal_plan_retry SET generation_id = ?, admission_write_id = ?, state = 'used', request_json = NULL,
+            planning_started = 0
           WHERE ${pendingMatch} AND expires_at > ${DB_NOW} AND week_end > ${DB_NOW}
             AND ? > ${DB_NOW} AND ? IS NULL AND ${profileVersionMatches}`)
           .bind(input.generationId, writeId, ...key, input.weekCutoff, input.rejection ?? null, ...profile),
@@ -279,16 +294,13 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
     async rejectMealRetry(identity, reason) {
       const admittedKey = [identity.chatId, identity.workflowId, identity.token, identity.workflowId] as const
       const admittedMatch = "chat_id = ? AND generation_id = ? AND token = ? AND retry_workflow_id = ?"
-      // A lost admission response can leave this instance with a lease even though planning never started.
+      // Durable admission state distinguishes failed entry from a retry that reached planning.
       const releaseUncheckpointed =
         reason === "start-failed"
           ? [
               db
                 .prepare(`UPDATE meal_plan_retry SET state = 'start-failed'
-          WHERE ${admittedMatch} AND state = 'used'
-            AND EXISTS (SELECT 1 FROM meal_plan_generation AS lease
-              WHERE lease.chat_id = meal_plan_retry.chat_id AND lease.generation_id = meal_plan_retry.generation_id
-                AND lease.status = 'generating')`)
+          WHERE ${admittedMatch} AND state = 'used' AND planning_started = 0`)
                 .bind(...admittedKey),
               db
                 .prepare(`DELETE FROM meal_plan_generation WHERE chat_id = ? AND generation_id = ?
@@ -324,6 +336,7 @@ function blankOffer() {
     retry_workflow_id: null,
     state: null,
     request_json: null,
+    planning_started: 1,
   }
 }
 
@@ -390,8 +403,10 @@ export function createMemoryMealRetryStore(
       if (
         (!row.state || row.state === "used") &&
         expiresAt > now &&
-        generation?.generationId === generationId &&
-        generation.status === "generating"
+        (!generation ||
+          generation.generationId === generationId ||
+          generation.status !== "generating" ||
+          generation.expiresAt <= now)
       ) {
         Object.assign(row, {
           token,
@@ -426,13 +441,11 @@ export function createMemoryMealRetryStore(
         row.state = "pending"
         row.retry_workflow_id = workflowId
       }
-      const lease = generations.get(chatId)
       if (
         row.state === "used" &&
+        row.planning_started === 0 &&
         row.generation_id === workflowId &&
-        row.retry_workflow_id === workflowId &&
-        lease?.generationId === workflowId &&
-        lease.status === "generating"
+        row.retry_workflow_id === workflowId
       )
         return { outcome: "reconcile", identity: { chatId, token, sourceId: row.generation_id, workflowId } }
       if (row.state !== "pending" || !row.request_json || row.retry_workflow_id !== workflowId)
@@ -442,6 +455,19 @@ export function createMemoryMealRetryStore(
         identity: { chatId, token, sourceId: row.generation_id, workflowId },
         request: JSON.parse(row.request_json) as MealRetryRequest,
       }
+    },
+
+    async markMealRetryPlanningStarted(identity) {
+      const row = rows.get(identity.chatId)
+      if (
+        row?.state !== "used" ||
+        row.generation_id !== identity.workflowId ||
+        row.token !== identity.token ||
+        row.retry_workflow_id !== identity.workflowId
+      )
+        return false
+      row.planning_started = 1
+      return true
     },
 
     async admitMealRetry(input) {
@@ -458,6 +484,7 @@ export function createMemoryMealRetryStore(
       row.generation_id = input.generationId
       row.state = "used"
       row.request_json = null
+      row.planning_started = 0
       takeLease(input, now)
       return "admitted"
     },
@@ -469,13 +496,12 @@ export function createMemoryMealRetryStore(
       if (
         reason === "start-failed" &&
         row.state === "used" &&
+        row.planning_started === 0 &&
         row.generation_id === identity.workflowId &&
-        row.retry_workflow_id === identity.workflowId &&
-        lease?.generationId === identity.workflowId &&
-        lease.status === "generating"
+        row.retry_workflow_id === identity.workflowId
       ) {
         row.state = "start-failed"
-        generations.delete(identity.chatId)
+        if (lease?.generationId === identity.workflowId) generations.delete(identity.chatId)
       }
       if (matches(row, identity)) {
         const now = new Date().toISOString()

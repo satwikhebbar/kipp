@@ -27,10 +27,10 @@ import {
   MEAL_NO_CHANGES,
   MEAL_OPEN_FEEDBACK_PROMPT,
   MEAL_PLAN_GENERATING,
-  MEAL_PLANNING_ATTEMPTS_EXHAUSTED,
   MEAL_PLANNING_CANCELED,
   MEAL_PLANNING_INCOMPLETE,
   MEAL_RETRY_OFFER,
+  MEAL_RETRY_RESUBMIT_NOTICE,
   MEAL_RETRY_WEEK_CLOSED,
   MEAL_REVISION_ATTEMPTS_EXHAUSTED,
   MEAL_STALE_PLAN,
@@ -419,8 +419,15 @@ export async function runAgentCenteredMealPlanningWorkflow(
   if (!admission) return
   const { profile, week, cutoff } = admission
   const generationId = event.instanceId
+  const retryIdentity = event.payload.retry?.identity
   let generationFinished = false
   try {
+    if (retryIdentity) {
+      const started = await stepDo(step, "meal-retry-mark-planning-started", () =>
+        store.markMealRetryPlanningStarted(retryIdentity),
+      )
+      if (!started) return
+    }
     if (event.payload.telegramUpdateId !== undefined || event.payload.retry) {
       await notify(env, step, event.payload.chatId, "Planning that now.", "meal-planning-generation-admitted").catch(
         () => logRuntime(env, { workflow: generationId, event: "meal-planning-admission-notice", outcome: "failed" }),
@@ -659,7 +666,7 @@ async function offerMealRetry(
 ): Promise<boolean> {
   const { chatId, userId, telegramMessageId, telegramUpdateId, requestText, invokedAtMs, retry } = event.payload
   if (!userId) {
-    await notify(env, step, chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED, noticeStep)
+    await notify(env, step, chatId, MEAL_RETRY_RESUBMIT_NOTICE, noticeStep)
     return false
   }
   const pinned = retry?.week ?? week
@@ -685,7 +692,7 @@ async function offerMealRetry(
       outcome: "failed",
       failureCategory: "storage",
     })
-    await notify(env, step, chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED, noticeStep)
+    await notify(env, step, chatId, MEAL_RETRY_RESUBMIT_NOTICE, noticeStep)
     return false
   }
   if (armed === "stale") return false
@@ -704,7 +711,7 @@ async function offerMealRetry(
           inline_keyboard: [[{ text: "Retry", callback_data: `${MEAL_RETRY_CALLBACK_PREFIX}${offer.token}` }]],
         },
       })
-    else await telegram.sendMessage(chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED)
+    else await telegram.sendMessage(chatId, MEAL_RETRY_RESUBMIT_NOTICE)
   }
   try {
     await step.do(noticeStep, () => deliver(true))

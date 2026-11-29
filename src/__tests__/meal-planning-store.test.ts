@@ -27,7 +27,7 @@ const WEEKS = { weekStart: "2999-09-07T00:00:00.000Z", weekEnd: "2999-09-12T23:5
 
 describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
   /** Uses a common test clock for the two persistence implementations. */
-  async function offeredRetry(expiresAt = "2026-09-10T03:30:00.000Z") {
+  async function offeredRetry(expiresAt = "2026-09-10T03:30:00.000Z", arm = true) {
     const store =
       backend === "D1" ? createMealPlanningStore(createClockedD1TestDb().d1) : createInMemoryMealPlanningStore()
     const profile = await store.loadOrCreateProfile(CHAT)
@@ -49,10 +49,12 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
     const button = { chatId: CHAT, userId: "owner", token: "token", workflowId: "child" }
     await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(true)
     const offer = { ...button, request, generationId: "source", expiresAt, weekCutoff: week.weekEnd }
-    await expect(store.armMealRetry(offer)).resolves.toBe("offered")
-    await expect(store.armMealRetry(offer)).resolves.toBe("offered")
-    expect(await store.activePlanGeneration(CHAT)).toBeNull()
-    return { store, profile, lease, invokedAtMs, button, request }
+    if (arm) {
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      expect(await store.activePlanGeneration(CHAT)).toBeNull()
+    }
+    return { store, profile, lease, invokedAtMs, button, request, offer }
   }
 
   it("enforces ownership, stable claims, one admission, and generation supersession", async () => {
@@ -78,10 +80,9 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
       )
       await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
       await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
-      await expect(store.claimMealRetry(button)).resolves.toEqual({
-        outcome: "reconcile",
-        identity: { ...claim.identity, sourceId: "child" },
-      })
+      await expect(store.markMealRetryPlanningStarted(claim.identity)).resolves.toBe(true)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe("used")
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "used" })
       await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(false)
       expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("child")
 
@@ -161,6 +162,22 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
     }
   })
 
+  it("offers after the generation lease expires but stays silent after supersession", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, lease, offer } = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await store.finishPlanGeneration(CHAT, lease.generationId)
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+
+      const newer = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await newer.store.startPlanGeneration({ ...newer.lease, generationId: "successor" })
+      await expect(newer.store.armMealRetry(newer.offer)).resolves.toBe("stale")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each([false, true])("settles lost admission without releasing another lease (replaced=%s)", async (replaced) => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
@@ -179,7 +196,8 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
       ).resolves.toBe("admitted")
 
       if (replaced) await store.startPlanGeneration({ ...lease, generationId: "different-run" })
-      const outcome = replaced ? "used" : "start-failed"
+      else await store.finishPlanGeneration(CHAT, button.workflowId)
+      const outcome = "start-failed"
       await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
       await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
       await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
