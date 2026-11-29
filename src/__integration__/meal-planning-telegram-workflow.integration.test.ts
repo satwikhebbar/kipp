@@ -668,6 +668,73 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it("reconciles a terminal retry after both its admission checkpoint and settlement are lost", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    const store = createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database)
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    mockGenerate.mockClear()
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    const retryId = wf.created[1].id
+
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-retry-admit-0") {
+        for (let attempt = 0; attempt < 3; attempt++) expect(await fn()).toBe("admitted")
+        throw new Error("admission checkpoint unavailable")
+      }
+      if (name === "meal-retry-settle-rejection") throw new Error("settlement unavailable")
+      return fn()
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("settlement unavailable")
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("used")
+    expect((await store.activePlanGeneration("100"))?.generationId).toBe(retryId)
+    const createdCount = wf.created.length
+
+    await handleTelegramWebhook(callback(token, 11), env)
+
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("start-failed")
+    expect(await store.activePlanGeneration("100")).toBeNull()
+    await waitForMessageText(network, "I couldn't start the retry. Run /mealplan")
+    expect(wf.created).toHaveLength(createdCount)
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("keeps a completed retry used when its generation lease is still present", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    const retryId = wf.created[1].id
+    // Leave the retry workflow's admission lease in place, then simulate completed status.
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-retry-settle-rejection") throw new Error("settlement unavailable")
+      const result = await fn()
+      if (name === "meal-retry-admit-0") throw new Error("checkpoint unavailable")
+      return result
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("settlement unavailable")
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("used")
+    expect(
+      (await createMealPlanningStore(env.MEAL_PLANNING_DB as D1Database).activePlanGeneration("100"))?.generationId,
+    ).toBe(retryId)
+    wf.setStatus(retryId, "complete")
+    expect((await (await wf.get(retryId)).status()).status).toBe("complete")
+    const before = wf.created.length
+    await handleTelegramWebhook(callback(token, 11), env)
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("used")
+    expect(wf.created).toHaveLength(before)
+  })
+
   it.each([
     "superseded",
     "offer expired",

@@ -37,6 +37,15 @@ export async function handleTelegramMealRetry(
     const store = createMealPlanningStore(env.MEAL_PLANNING_DB)
     const workflowId = await deterministicWorkflowId("meal-retry", token)
     const claim = await store.claimMealRetry({ chatId, userId: String(query.from.id), token, workflowId })
+    if (claim.outcome === "reconcile") {
+      const status = await (await env.MEAL_PLANNING_WORKFLOW.get(workflowId)).status()
+      if (status.status === "errored" || status.status === "terminated") {
+        await send(mealRetryNotice(await store.rejectMealRetry(claim.identity, "start-failed")))
+      } else {
+        await send(mealRetryNotice("used"))
+      }
+      return new Response("OK")
+    }
     if (claim.outcome !== "pending") {
       await send(mealRetryNotice(claim.outcome))
       return new Response("OK")

@@ -29,6 +29,7 @@ export interface MealRetryIdentity {
 export type MealRetryOutcome = "stale" | "used" | Rejection
 type ClaimResult =
   | { outcome: MealRetryOutcome }
+  | { outcome: "reconcile"; identity: MealRetryIdentity }
   | {
       outcome: "pending"
       identity: MealRetryIdentity
@@ -196,7 +197,7 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
     async claimMealRetry(input) {
       const { chatId, userId, token, workflowId } = input
       const scope = [chatId, token, userId] as const
-      const results = await db.batch<RetryRow>([
+      const results = await db.batch<RetryRow & { reconcile: number }>([
         db
           .prepare(`UPDATE meal_plan_retry SET ${clearOffer}
           WHERE chat_id = ? AND token = ? AND owner_id = ? AND forget_at <= ${DB_NOW}`)
@@ -210,10 +211,20 @@ export function createD1MealRetryStore(db: D1Database): MealRetryStore {
           .prepare(`UPDATE meal_plan_retry SET state = 'pending', retry_workflow_id = ?
           WHERE chat_id = ? AND token = ? AND owner_id = ? AND state = 'offered' AND expires_at > ${DB_NOW}`)
           .bind(workflowId, ...scope),
-        db.prepare("SELECT * FROM meal_plan_retry WHERE chat_id = ? AND token = ? AND owner_id = ?").bind(...scope),
+        db
+          .prepare(`SELECT *, state = 'used' AND generation_id = retry_workflow_id AND retry_workflow_id = ?
+          AND EXISTS (SELECT 1 FROM meal_plan_generation AS lease WHERE lease.chat_id = meal_plan_retry.chat_id
+            AND lease.generation_id = meal_plan_retry.generation_id AND lease.status = 'generating') AS reconcile
+          FROM meal_plan_retry WHERE chat_id = ? AND token = ? AND owner_id = ?`)
+          .bind(workflowId, ...scope),
       ])
       const row = results.at(-1)?.results[0]
       if (!row) return { outcome: "stale" }
+      if (row.reconcile)
+        return {
+          outcome: "reconcile",
+          identity: { chatId, token, sourceId: row.generation_id, workflowId },
+        }
       if (row.state !== "pending" || !row.request_json || row.retry_workflow_id !== workflowId)
         return { outcome: terminalOutcome(row) }
       return {
@@ -415,6 +426,15 @@ export function createMemoryMealRetryStore(
         row.state = "pending"
         row.retry_workflow_id = workflowId
       }
+      const lease = generations.get(chatId)
+      if (
+        row.state === "used" &&
+        row.generation_id === workflowId &&
+        row.retry_workflow_id === workflowId &&
+        lease?.generationId === workflowId &&
+        lease.status === "generating"
+      )
+        return { outcome: "reconcile", identity: { chatId, token, sourceId: row.generation_id, workflowId } }
       if (row.state !== "pending" || !row.request_json || row.retry_workflow_id !== workflowId)
         return { outcome: terminalOutcome(row) }
       return {

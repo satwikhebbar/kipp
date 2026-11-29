@@ -78,7 +78,10 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
       )
       await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
       await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
-      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "used" })
+      await expect(store.claimMealRetry(button)).resolves.toEqual({
+        outcome: "reconcile",
+        identity: { ...claim.identity, sourceId: "child" },
+      })
       await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(false)
       expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("child")
 
@@ -93,6 +96,7 @@ describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
       const queued = await store.claimMealRetry(next)
       if (queued.outcome !== "pending") throw new Error("expected a new pending Retry")
       await store.admitMealCommand({ ...lease, generationId: "newer-command", invokedAtMs, updateOrder: 2 })
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "stale" })
       await expect(
         store.admitMealRetry({ ...retry, generationId: next.workflowId, identity: queued.identity }),
       ).resolves.toBe("stale")
