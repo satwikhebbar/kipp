@@ -345,9 +345,14 @@ function stubNetwork(deepseekResponses: unknown[], decisionsCost: number | null 
       return jsonResponse({ ok: true, result: { message_id: messageId++ } })
     }
     if (urlStr.includes("openrouter.ai/api/alpha/decisions")) {
-      const body = JSON.parse(init?.body as string)
+      const body = JSON.parse(init?.body as string) as { questions: Record<string, { type: string }> }
       return jsonResponse({
-        answers: Object.fromEntries(Object.keys(body.questions).map((id) => [id, { type: "noul", noul: 1 }])),
+        answers: Object.fromEntries(
+          Object.entries(body.questions).map(([id, question]) => [
+            id,
+            question.type === "choice" ? { type: "choice", choice: "no_specific_evidence" } : { type: "noul", noul: 1 },
+          ]),
+        ),
         usage: { input_tokens: 10, output_tokens: 2, ...(decisionsCost === null ? {} : { cost: decisionsCost }) },
       })
     }

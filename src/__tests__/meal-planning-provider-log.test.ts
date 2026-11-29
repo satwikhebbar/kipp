@@ -1,8 +1,55 @@
 import { describe, expect, it, vi } from "vitest"
 import type { Env } from "../core/types"
-import { logProviderRequestEvent } from "../meal-planning/agent-workflow"
+import { logPolicyVerification, logProviderRequestEvent } from "../meal-planning/agent-workflow"
 
 describe("meal-planning provider request log", () => {
+  it("records only policy verification metadata and omits unavailable scores", () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {})
+    try {
+      const policy = {
+        verdict: "contradicted",
+        reason: "easy-buy",
+        score: 0.02,
+        choiceConfidence: 0.94,
+        detail: "Private policy rationale and shopping list",
+        day: "Mon",
+        slot: "snack1",
+        label: "Private policy label",
+        policyId: "custom-policy-id",
+      } as const
+      logPolicyVerification({ LOG_LEVEL: "info" }, "wf-1", 2, 1, policy)
+      logPolicyVerification({ LOG_LEVEL: "info" }, "wf-1", 3, 1, {
+        verdict: "verifier-error",
+        reason: "protocol-error",
+      })
+      expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
+        {
+          timestamp: expect.any(String),
+          component: "kipp-runtime",
+          workflow: "wf-1",
+          event: "meal-planning-policy-verification",
+          outcome: "succeeded",
+          details: { verdict: "contradicted", reason: "easy-buy" },
+          metrics: { batch: 2, policyOrdinal: 1, score: 0.02, choiceConfidence: 0.94 },
+        },
+        {
+          timestamp: expect.any(String),
+          component: "kipp-runtime",
+          workflow: "wf-1",
+          event: "meal-planning-policy-verification",
+          outcome: "failed",
+          details: { verdict: "verifier-error", reason: "protocol-error" },
+          metrics: { batch: 3, policyOrdinal: 1 },
+        },
+      ])
+      log.mockClear()
+      logPolicyVerification({ LOG_LEVEL: undefined }, "wf-1", 1, 1, policy)
+      expect(log).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it("surfaces protocol-failure diagnostics without attaching the provider payload", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {})
     try {

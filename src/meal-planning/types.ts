@@ -17,6 +17,7 @@ export const FAILURE_CODES = [
   "missing_policy_outcome",
   "persistent_policy_outcome_unsubstantiated",
   "persistent_policy_outcome_unverified",
+  "persistent_policy_verifier_error",
   "unscoped_cell_changed",
   "unaddressed_feedback",
   "feedback_unverified",

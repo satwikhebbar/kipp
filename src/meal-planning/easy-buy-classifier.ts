@@ -1,4 +1,9 @@
-import type { DecisionQuestion, DecisionsClient, DecisionUsage } from "../providers/openrouter-decisions"
+import type {
+  DecisionAnswer,
+  DecisionQuestion,
+  DecisionsClient,
+  DecisionUsage,
+} from "../providers/openrouter-decisions"
 import { findProhibitedEasyBuys, isKnownOrdinaryEasyBuy } from "./easy-buys"
 import type { PolicyOutcomeValue, WeeklyInventory } from "./types"
 
@@ -18,8 +23,7 @@ export interface EasyBuyClassification {
   nonOrdinaryEasyBuys: NonOrdinaryEasyBuy[]
   unsuitablePackedMeals: PackedMealClassification[]
   unverifiedPackedMeals: PackedMealClassification[]
-  unsupportedPolicyOutcomes: PersistentPolicyClassification[]
-  unverifiedPolicyOutcomes: PersistentPolicyClassification[]
+  policyOutcomes: PersistentPolicyClassification[]
   unaddressedFeedback: FeedbackClassification[]
   unverifiedFeedback: FeedbackClassification[]
   usage: DecisionUsage
@@ -72,13 +76,39 @@ export interface PersistentPolicyCheck {
     ingredients: readonly string[]
     cookMinutes: number
     priorNightPrep: boolean
+    morningCookingSlot?: boolean
+    packedSlot?: boolean
   }[]
 }
 
-export interface PersistentPolicyClassification {
+type PolicyFact = "morning-cooking" | "prior-night-prep" | "prior-week-repeat" | "easy-buy"
+type PolicyGap = "dryness-unknown" | "packing-time-unknown"
+type PolicyEvidence = { detail: string; day?: string; slot?: string } & (
+  | { kind: "fact"; reason: PolicyFact }
+  | { kind: "gap"; reason: PolicyGap }
+)
+
+export interface PolicyVerificationDiagnostic {
+  verdict: "supported" | "contradicted" | "uncertain" | "verifier-error"
+  reason:
+    | PolicyFact
+    | "claim-supported"
+    | "ambiguous-score"
+    | "missing-evidence-choice"
+    | "missing-primary-answer"
+    | "invalid-primary-answer"
+    | "request-failure"
+    | "protocol-error"
+  score?: number
+  choiceConfidence?: number
+}
+
+export interface PersistentPolicyClassification extends PolicyVerificationDiagnostic {
   policyId: string
   label: string
   detail: string
+  day?: string
+  slot?: string
 }
 
 /** An authoritative feedback request that could not be semantically verified. */
@@ -136,13 +166,113 @@ export interface EasyBuyClassifier {
 }
 
 const ZERO_USAGE: DecisionUsage = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
+const NO_SPECIFIC_EVIDENCE = "no_specific_evidence"
+
+/** Builds question-local options backed by the exact hydrated plan and comparison baseline. */
+function policyEvidenceOptions(policy: PersistentPolicyCheck, index: number): ReadonlyMap<string, PolicyEvidence> {
+  const options: PolicyEvidence[] = []
+  for (const cell of policy.planCells) {
+    const location = { day: cell.day, slot: cell.slot }
+    const where = `${cell.day} ${cell.slot}`
+    if (cell.morningCookingSlot && cell.cookMinutes > 0)
+      options.push({
+        ...location,
+        kind: "fact",
+        reason: "morning-cooking",
+        detail: `${where} has ${cell.cookMinutes} minutes of planned morning cooking.`,
+      })
+    if (cell.priorNightPrep)
+      options.push({ ...location, kind: "fact", reason: "prior-night-prep", detail: `${where} uses prior-night prep.` })
+    if (
+      policy.priorWeekPlanCells.some(
+        (prior) => prior.day === cell.day && prior.slot === cell.slot && prior.dish === cell.dish,
+      )
+    )
+      options.push({
+        ...location,
+        kind: "fact",
+        reason: "prior-week-repeat",
+        detail: `${where} repeats the dish from the same slot last week.`,
+      })
+    if (cell.packedSlot) {
+      options.push({
+        ...location,
+        kind: "gap",
+        reason: "dryness-unknown",
+        detail: `The plan does not establish whether ${where} is dry when packed.`,
+      })
+      options.push({
+        ...location,
+        kind: "gap",
+        reason: "packing-time-unknown",
+        detail: `The plan does not establish how long ${where} takes to pack.`,
+      })
+    }
+  }
+  for (const item of policy.easyBuys)
+    options.push({ kind: "fact", reason: "easy-buy", detail: `The plan lists ${item} as an easy buy.` })
+  return new Map(options.map((option, optionIndex) => [`e_${index}_${optionIndex}`, option]))
+}
+
+/** Accepts only real probabilities for policy verdicts and diagnostics. */
+function isProbability(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+/** Interprets the primary score and a policy-local evidence choice without trusting provider text. */
+function classifyPolicyOutcome(
+  policy: PersistentPolicyCheck,
+  answer: DecisionAnswer | undefined,
+  citation: DecisionAnswer | undefined,
+  options: ReadonlyMap<string, PolicyEvidence>,
+  threshold: number,
+): PersistentPolicyClassification {
+  const claim = `outcome "${policy.outcome}" for persistent policy "${policy.label}"`
+  const base = {
+    policyId: policy.policyId,
+    label: policy.label,
+    ...(citation?.type === "choice" && isProbability(citation.confidence)
+      ? { choiceConfidence: citation.confidence }
+      : {}),
+  }
+  if (answer?.type !== "noul" || !isProbability(answer.noul))
+    return {
+      ...base,
+      verdict: "verifier-error",
+      reason: answer === undefined ? "missing-primary-answer" : "invalid-primary-answer",
+      detail: `${claim} could not be verified because the verifier returned no usable verdict`,
+    }
+  const score = answer.noul
+  if (score >= threshold)
+    return { ...base, score, verdict: "supported", reason: "claim-supported", detail: `${claim} is supported` }
+
+  const evidence = citation?.type === "choice" ? options.get(citation.choice) : undefined
+  const negative = score <= 1 - threshold
+  if (negative && evidence?.kind === "fact")
+    return {
+      ...base,
+      score,
+      verdict: "contradicted",
+      reason: evidence.reason,
+      ...(evidence.day !== undefined ? { day: evidence.day, slot: evidence.slot } : {}),
+      detail: `${claim} is contradicted by the hydrated plan. ${evidence.detail}`,
+    }
+  const gap = evidence?.kind === "gap" ? evidence : undefined
+  return {
+    ...base,
+    score,
+    verdict: "uncertain",
+    reason: negative ? "missing-evidence-choice" : "ambiguous-score",
+    ...(gap ? { day: gap.day, slot: gap.slot } : {}),
+    detail: `${claim} could not be verified. ${gap?.detail ?? "The verifier could not identify evidence supporting or contradicting the claim."}`,
+  }
+}
 
 /**
  * Creates a batched semantic classifier for easy buys, packed meals, and
  * persistent-policy outcome claims. Deterministically rejected easy buys are
- * skipped; each remaining check becomes a separate `noul` question. A `noul`
- * probability above the threshold accepts; a low or uncertain probability
- * never permits unverified evidence.
+ * skipped. Policy checks also ask for a server-provided evidence option in the
+ * same request so a failed claim can identify the fact or gap behind it.
  */
 export function createEasyBuyClassifier(
   decisions: DecisionsClient,
@@ -163,8 +293,7 @@ export function createEasyBuyClassifier(
           nonOrdinaryEasyBuys: [],
           unsuitablePackedMeals: [],
           unverifiedPackedMeals: [],
-          unsupportedPolicyOutcomes: [],
-          unverifiedPolicyOutcomes: [],
+          policyOutcomes: [],
           unaddressedFeedback: [],
           unverifiedFeedback: [],
           usage: ZERO_USAGE,
@@ -198,25 +327,44 @@ export function createEasyBuyClassifier(
           },
         }
       })
-      persistentPolicies.forEach((policy, index) => {
-        questions[`persistent_policy_${index}`] = {
+      const policyEvidence: Record<string, unknown> = {}
+      const policyOptions = persistentPolicies.map((policy, index) => {
+        const questionId = `persistent_policy_${index}`
+        policyEvidence[questionId] = {
+          policyId: policy.policyId,
+          label: policy.label,
+          policy: policy.value,
+          recordedOutcome: policy.outcome,
+          rationale: policy.rationale,
+          easyBuys: policy.easyBuys,
+          weeklyInventory: policy.weeklyInventory,
+          priorWeekPlanCells: policy.priorWeekPlanCells,
+          planCells: policy.planCells,
+        }
+        questions[questionId] = {
           type: "noul",
-          instructions: {
-            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Judge the claim against the policy text, rationale, and both current and prior-week plan evidence. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
-            policyId: policy.policyId,
-            policy: policy.value,
-            recordedOutcome: policy.outcome,
-            rationale: policy.rationale,
-            easyBuys: policy.easyBuys,
-            weeklyInventory: policy.weeklyInventory,
-            priorWeekPlanCells: policy.priorWeekPlanCells,
-            planCells: policy.planCells,
-          },
+          instructions: `Use policyEvidence.${questionId} from the shared state. Does the hydrated plan support the recorded claim for this policy? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Respect qualifiers such as usually and stated exceptions. When comparing a repeated snack, match the same weekday and slot. Use an intermediate probability when facts are missing, the policy is ambiguous, or the rationale is the only support.`,
           criteria: {
             true: "The hydrated plan evidence supports the recorded outcome and rationale for this persistent policy.",
-            false: "The hydrated plan contradicts or does not support the recorded outcome or rationale.",
+            false:
+              "The hydrated plan contains evidence that contradicts the recorded outcome or rationale under this policy.",
           },
         }
+        const options = policyEvidenceOptions(policy, index)
+        questions[`persistent_policy_evidence_${index}`] = {
+          type: "choice",
+          instructions: `Use policyEvidence.${questionId} from the shared state. Which single option explains why the evidence contradicts this claim or why the facts are insufficient to judge it? Choose a fact only if it contradicts this outcome or rationale under the exact policy, respecting qualifiers, exceptions, and truthful trade-offs. Choose a gap only if the missing fact prevents judging the claim. For a supported claim or no relevant listed option, choose no_specific_evidence.`,
+          criteria: {
+            [NO_SPECIFIC_EVIDENCE]: "No listed fact contradicts the claim and no listed gap explains uncertainty.",
+            ...Object.fromEntries(
+              [...options].map(([id, option]) => [
+                id,
+                `${option.kind === "fact" ? "Recorded fact" : "Missing fact"}. ${option.detail}`,
+              ]),
+            ),
+          },
+        }
+        return options
       })
       feedbackChecks.forEach((check, index) => {
         questions[`feedback_${index}`] = {
@@ -242,7 +390,12 @@ export function createEasyBuyClassifier(
           },
         }
       })
-      const result = await decisions.decide({ state: CLASSIFICATION_POLICY, questions })
+      const result = await decisions.decide({
+        state: persistentPolicies.length
+          ? { instructions: CLASSIFICATION_POLICY, policyEvidence }
+          : CLASSIFICATION_POLICY,
+        questions,
+      })
       const nonOrdinaryEasyBuys: NonOrdinaryEasyBuy[] = []
       candidates.forEach((item, index) => {
         const answer = result.answers[`easy_buy_${index}`]
@@ -289,28 +442,15 @@ export function createEasyBuyClassifier(
           })
         }
       })
-      const unsupportedPolicyOutcomes: PersistentPolicyClassification[] = []
-      const unverifiedPolicyOutcomes: PersistentPolicyClassification[] = []
-      persistentPolicies.forEach((policy, index) => {
-        const base = { policyId: policy.policyId, label: policy.label }
-        const answer = result.answers[`persistent_policy_${index}`]
-        if (answer?.type !== "noul" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
-          unverifiedPolicyOutcomes.push({
-            ...base,
-            detail: `outcome "${policy.outcome}" for persistent policy "${policy.label}" could not be verified`,
-          })
-        } else if (answer.noul <= 1 - threshold) {
-          unsupportedPolicyOutcomes.push({
-            ...base,
-            detail: `outcome "${policy.outcome}" for persistent policy "${policy.label}" is not supported by the hydrated plan`,
-          })
-        } else if (answer.noul < threshold) {
-          unverifiedPolicyOutcomes.push({
-            ...base,
-            detail: `outcome "${policy.outcome}" for persistent policy "${policy.label}" could not be verified`,
-          })
-        }
-      })
+      const policyOutcomes = persistentPolicies.map((policy, index) =>
+        classifyPolicyOutcome(
+          policy,
+          result.answers[`persistent_policy_${index}`],
+          result.answers[`persistent_policy_evidence_${index}`],
+          policyOptions[index],
+          threshold,
+        ),
+      )
       const unaddressedFeedback: FeedbackClassification[] = []
       const unverifiedFeedback: FeedbackClassification[] = []
       feedbackChecks.forEach((check, index) => {
@@ -336,8 +476,7 @@ export function createEasyBuyClassifier(
         nonOrdinaryEasyBuys,
         unsuitablePackedMeals,
         unverifiedPackedMeals,
-        unsupportedPolicyOutcomes,
-        unverifiedPolicyOutcomes,
+        policyOutcomes,
         unaddressedFeedback,
         unverifiedFeedback,
         usage: result.usage,
