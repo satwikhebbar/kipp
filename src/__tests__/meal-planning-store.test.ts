@@ -25,6 +25,189 @@ import { createClockedD1TestDb, createD1TestDb, d1Count, d1Scalar } from "./d1-t
 const CHAT = "chat-1"
 const WEEKS = { weekStart: "2999-09-07T00:00:00.000Z", weekEnd: "2999-09-12T23:59:59.000Z" }
 
+describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
+  /** Uses a common test clock for the two persistence implementations. */
+  async function offeredRetry(expiresAt = "2026-09-10T03:30:00.000Z", arm = true) {
+    const store =
+      backend === "D1" ? createMealPlanningStore(createClockedD1TestDb().d1) : createInMemoryMealPlanningStore()
+    const profile = await store.loadOrCreateProfile(CHAT)
+    const lease = { chatId: CHAT, generationId: "source", expiresAt: "2026-09-09T05:00:00.000Z" }
+    const invokedAtMs = Date.now()
+    const week = {
+      weekStart: "2026-09-06T18:30:00.000Z",
+      weekEnd: "2026-09-12T18:29:59.000Z",
+      timezone: "Asia/Kolkata",
+    }
+    const request = {
+      chatId: CHAT,
+      userId: "owner",
+      telegramMessageId: 1,
+      requestText: "weekly request",
+      invokedAtMs,
+      week,
+    }
+    const button = { chatId: CHAT, userId: "owner", token: "token", workflowId: "child" }
+    await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(true)
+    const offer = { ...button, request, generationId: "source", expiresAt, weekCutoff: week.weekEnd }
+    if (arm) {
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      expect(await store.activePlanGeneration(CHAT)).toBeNull()
+    }
+    return { store, profile, lease, invokedAtMs, button, request, offer }
+  }
+
+  it("enforces ownership, stable claims, one admission, and generation supersession", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, invokedAtMs, button, request } = await offeredRetry()
+      await expect(store.claimMealRetry({ ...button, userId: "foreign" })).resolves.toEqual({ outcome: "stale" })
+      await expect(store.claimMealRetry({ ...button, chatId: "foreign" })).resolves.toEqual({ outcome: "stale" })
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      expect(claim.request).toEqual(request)
+      await expect(store.claimMealRetry(button)).resolves.toEqual(claim)
+      const retry = {
+        ...lease,
+        generationId: "child",
+        identity: claim.identity,
+        profileVersion: profile.configurationVersion,
+        weekCutoff: request.week.weekEnd,
+      }
+      await expect(store.admitMealRetry({ ...retry, profileVersion: profile.configurationVersion + 1 })).resolves.toBe(
+        "profile-changed",
+      )
+      await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
+      await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
+      await expect(store.markMealRetryPlanningStarted(claim.identity)).resolves.toBe(true)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe("used")
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "used" })
+      await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(false)
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("child")
+
+      const next = { ...button, token: "second-token", workflowId: "second-child" }
+      await store.armMealRetry({
+        ...next,
+        request,
+        generationId: "child",
+        expiresAt: lease.expiresAt,
+        weekCutoff: request.week.weekEnd,
+      })
+      const queued = await store.claimMealRetry(next)
+      if (queued.outcome !== "pending") throw new Error("expected a new pending Retry")
+      await store.admitMealCommand({ ...lease, generationId: "newer-command", invokedAtMs, updateOrder: 2 })
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "stale" })
+      await expect(
+        store.admitMealRetry({ ...retry, generationId: next.workflowId, identity: queued.identity }),
+      ).resolves.toBe("stale")
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("newer-command")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["expired", "week-closed"] as const)("rejects a pending retry at the %s boundary", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const deadline = "2026-09-09T04:00:00.000Z"
+      const { store, profile, lease, button, request } = await offeredRetry(deadline)
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      vi.setSystemTime(Date.parse(deadline))
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: outcome === "week-closed" ? deadline : request.week.weekEnd,
+        }),
+      ).resolves.toBe(outcome)
+      expect(await store.activePlanGeneration(CHAT)).toBeNull()
+      await expect(store.rejectMealRetry(claim.identity, outcome)).resolves.toBe(outcome)
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("cannot commit after the original cutoff even if the current schedule extends the week", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, button, request } = await offeredRetry()
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      const cutoff = "2026-09-09T04:00:00.000Z"
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: cutoff,
+        }),
+      ).resolves.toBe("admitted")
+      vi.setSystemTime(Date.parse(cutoff))
+      await expect(
+        store.createActivePlan(
+          createInput({ generationId: button.workflowId, weekEnd: request.week.weekEnd, retryWeekCutoff: cutoff }),
+        ),
+      ).rejects.toBeInstanceOf(PlanWeekClosedError)
+      expect(await store.activePlan(CHAT)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("offers after the generation lease expires but stays silent after supersession", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, lease, offer } = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await store.finishPlanGeneration(CHAT, lease.generationId)
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+
+      const newer = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await newer.store.startPlanGeneration({ ...newer.lease, generationId: "successor" })
+      await expect(newer.store.armMealRetry(newer.offer)).resolves.toBe("stale")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([false, true])("settles lost admission without releasing another lease (replaced=%s)", async (replaced) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, button, request } = await offeredRetry()
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: request.week.weekEnd,
+        }),
+      ).resolves.toBe("admitted")
+
+      if (replaced) await store.startPlanGeneration({ ...lease, generationId: "different-run" })
+      else await store.finishPlanGeneration(CHAT, button.workflowId)
+      const outcome = "start-failed"
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe(replaced ? "different-run" : undefined)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 function candidate(grid = {}): MealPlanCandidate {
   return { grid, easyBuys: [], policyOutcomes: { "snack-policy": { outcome: "satisfied", rationale: "dry snacks" } } }
 }

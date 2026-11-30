@@ -8,6 +8,7 @@ import {
 } from "../agent/meal-planning-session"
 import { computeVersionCost, formatCostLine } from "../core/cost"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
+import { localDateAt } from "../core/time"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowInteractionKind } from "../core/types"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { createTelegramClient } from "../integrations/telegram"
@@ -26,12 +27,17 @@ import {
   MEAL_NO_CHANGES,
   MEAL_OPEN_FEEDBACK_PROMPT,
   MEAL_PLAN_GENERATING,
-  MEAL_PLANNING_ATTEMPTS_EXHAUSTED,
   MEAL_PLANNING_CANCELED,
   MEAL_PLANNING_INCOMPLETE,
+  MEAL_RETRY_OFFER,
+  MEAL_RETRY_RESUBMIT_NOTICE,
+  MEAL_RETRY_WEEK_CLOSED,
+  MEAL_REVISION_ATTEMPTS_EXHAUSTED,
   MEAL_STALE_PLAN,
+  mealRetryNotice,
   renderPlanLaunchMessage,
 } from "./messages"
+import { MEAL_RETRY_CALLBACK_PREFIX, MEAL_RETRY_LIFETIME_MS, type MealRetryOutcome } from "./retry-store"
 import { validateMealSchedule } from "./schedule"
 import { mealSessionReferences } from "./session-references"
 import {
@@ -50,7 +56,12 @@ import {
 import { coerceSubmission, type Submission } from "./submissions"
 import type { FeedbackItem, FeedbackTarget, MealDefinition, MealPlanCandidate, MealPlanContext } from "./types"
 import { enrichLunchVideos } from "./video"
-import { previousPlanningWeekStart, resolvePlanningWeek } from "./week"
+import {
+  pinnedPlanningWeekEnd,
+  previousPlanningWeekStart,
+  type ResolvedPlanningWeek,
+  resolvePlanningWeek,
+} from "./week"
 import type { MealPlanningWorkflowParams } from "./workflow"
 
 const MEAL_PLANNING_TIMEZONE_DEFAULT = "Asia/Kolkata"
@@ -60,6 +71,7 @@ const MEAL_CLARIFICATION_TTL_MS = 900_000 // 15 minutes: clarification prompt li
 const MEAL_FEEDBACK_REPLY_TTL_MS = 900_000 // 15 minutes: feedback prompt lifetime
 const MEAL_PLANNING_GROUP = "meal-planning"
 const MEAL_MAX_SESSION_TURNS = 10
+const MAX_RETRY_PROFILE_ATTEMPTS = 3
 const MILLISECONDS_PER_SECOND = 1_000
 const TRANSCRIPT_TEXT_MAX_CHARACTERS = 4_000
 const MEAL_PLANNER_PROVIDER = "openrouter"
@@ -112,6 +124,7 @@ type PlanningOutcome =
       update: Extract<MealPlanningTerminalOutcome, { kind: "update_week_context" }>["update"]
     }
   | { kind: "abandoned" }
+  | { kind: "exhausted"; noticeStep: string }
 
 /** Render meal definition. */
 function renderMealDefinition(meal: MealDefinition, reference: string): string {
@@ -402,31 +415,24 @@ export async function runAgentCenteredMealPlanningWorkflow(
   const store = createStore(env)
   const timezone = env.TIMEZONE || MEAL_PLANNING_TIMEZONE_DEFAULT
 
-  const profile = await stepDo(step, "meal-planning-load-profile", () =>
-    store.loadOrCreateProfile(event.payload.chatId),
-  )
-  const scheduleIssues = validateMealSchedule(profile.schedule, profile.profile)
-  if (scheduleIssues.length > 0) {
-    await notify(
-      env,
-      step,
-      event.payload.chatId,
-      `Your meal schedule needs an eligible established meal for each slot when new foods are disabled. ${scheduleIssues.join("; ")}`,
-      "meal-planning-invalid-schedule",
-    )
-    return
-  }
+  const admission = await prepareMealGeneration(env, step, event, store, timezone)
+  if (!admission) return
+  const { profile, week, cutoff } = admission
   const generationId = event.instanceId
-  await stepDo(step, "meal-planning-start-generation-lease", () =>
-    store.startPlanGeneration({
-      chatId: event.payload.chatId,
-      generationId,
-      expiresAt: new Date(Date.now() + MEAL_PLAN_GENERATION_LEASE_MS).toISOString(),
-    }),
-  )
+  const retryIdentity = event.payload.retry?.identity
   let generationFinished = false
   try {
-    const week = resolvePlanningWeek(event.payload.invokedAtMs, timezone, event.payload.requestText, profile.schedule)
+    if (retryIdentity) {
+      const started = await stepDo(step, "meal-retry-mark-planning-started", () =>
+        store.markMealRetryPlanningStarted(retryIdentity),
+      )
+      if (!started) return
+    }
+    if (event.payload.telegramUpdateId !== undefined || event.payload.retry) {
+      await notify(env, step, event.payload.chatId, "Planning that now.", "meal-planning-generation-admitted").catch(
+        () => logRuntime(env, { workflow: generationId, event: "meal-planning-admission-notice", outcome: "failed" }),
+      )
+    }
     const recent = await stepDo(step, "meal-planning-read-recent", () => store.activePlan(event.payload.chatId))
     const priorWeek = await stepDo(step, "meal-planning-read-prior-week", () =>
       store.latestPlanForWeek(event.payload.chatId, previousPlanningWeekStart(week.weekStart, timezone)),
@@ -454,7 +460,7 @@ export async function runAgentCenteredMealPlanningWorkflow(
     const messages: ToolConversationMessage[] = [
       {
         role: "user",
-        text: `${renderPlanningTimeContext(new Date(), timezone, week.weekStart, week.weekEnd)}\nRequest: ${event.payload.requestText || "/mealplan"}\n\n${renderHouseholdContext(context)}`,
+        text: `${renderPlanningTimeContext(new Date(), timezone, week.weekStart, week.weekEnd)}\n${retryDateReference(event.payload)}Request: ${event.payload.requestText || "/mealplan"}\n\n${renderHouseholdContext(context)}`,
       },
     ]
     const planning = await runPlanningSession(env, step, event, {
@@ -463,7 +469,19 @@ export async function runAgentCenteredMealPlanningWorkflow(
       isRevision: false,
       occurrence: "initial",
     })
-    if (planning?.outcome.kind !== "proposed") return
+    if (planning.outcome.kind === "exhausted") {
+      generationFinished = await offerMealRetry(
+        env,
+        step,
+        event,
+        store,
+        { ...week, timezone },
+        cutoff,
+        planning.outcome.noticeStep,
+      )
+      return
+    }
+    if (planning.outcome.kind !== "proposed") return
     const outcome = planning.outcome
 
     // Optional enrichment must precede the persist batch: version rows are insert-only (§8).
@@ -479,6 +497,7 @@ export async function runAgentCenteredMealPlanningWorkflow(
           chatId: event.payload.chatId,
           weekStart: week.weekStart,
           weekEnd: week.weekEnd,
+          retryWeekCutoff: cutoff,
           timezone,
           schedule: context.schedule,
           establishedMealDefinitions:
@@ -518,13 +537,7 @@ export async function runAgentCenteredMealPlanningWorkflow(
       return
     }
     if (created === "week-closed") {
-      await notify(
-        env,
-        step,
-        event.payload.chatId,
-        "That planning week has closed. Run /mealplan to request a new plan.",
-        "meal-planning-notify-week-closed",
-      )
+      await notify(env, step, event.payload.chatId, MEAL_RETRY_WEEK_CLOSED, "meal-planning-notify-week-closed")
       return
     }
     if (!created) return
@@ -550,6 +563,168 @@ export async function runAgentCenteredMealPlanningWorkflow(
         store.finishPlanGeneration(event.payload.chatId, generationId, true),
       )
   }
+}
+
+/** Applies admission and current household validation before any provider calls. */
+async function prepareMealGeneration(
+  env: Env,
+  step: WorkflowStep,
+  event: WorkflowEvent<MealPlanningWorkflowParams>,
+  store: MealPlanningStore,
+  timezone: string,
+): Promise<{ profile: StoredMealProfile; week: ResolvedPlanningWeek; cutoff?: string } | null> {
+  const { chatId, invokedAtMs, requestText, telegramMessageId, telegramUpdateId, retry } = event.payload
+  const generationId = event.instanceId
+  const lease = () => ({
+    chatId,
+    generationId,
+    expiresAt: new Date(Date.now() + MEAL_PLAN_GENERATION_LEASE_MS).toISOString(),
+  })
+  if (!retry) {
+    const profile = await stepDo(step, "meal-planning-load-profile", () => store.loadOrCreateProfile(chatId))
+    const issues = validateMealSchedule(profile.schedule, profile.profile)
+    if (issues.length) {
+      await notify(
+        env,
+        step,
+        chatId,
+        `Your meal schedule needs an eligible established meal for each slot when new foods are disabled. ${issues.join("; ")}`,
+        "meal-planning-invalid-schedule",
+      )
+      return null
+    }
+    const week = resolvePlanningWeek(invokedAtMs, timezone, requestText, profile.schedule)
+    const admitted = await stepDo(step, "meal-planning-start-generation-lease", () =>
+      store.admitMealCommand({
+        ...lease(),
+        invokedAtMs,
+        updateOrder: telegramUpdateId ?? telegramMessageId,
+      }),
+    )
+    if (!admitted) return null
+    return { profile, week }
+  }
+
+  const { identity, week: original } = retry
+  if (identity.chatId !== chatId || identity.workflowId !== generationId) return null
+  let rejection: MealRetryOutcome = "start-failed"
+  try {
+    for (let attempt = 0; attempt < MAX_RETRY_PROFILE_ATTEMPTS; attempt++) {
+      const profile = await stepDo(step, `meal-retry-load-profile-${attempt}`, () => store.loadOrCreateProfile(chatId))
+      const timezoneChanged = timezone !== original.timezone
+      const weekEnd = timezoneChanged
+        ? original.weekEnd
+        : pinnedPlanningWeekEnd(original.weekStart, timezone, profile.schedule)
+      const cutoff = weekEnd < original.weekEnd ? weekEnd : original.weekEnd
+      const issues = validateMealSchedule(profile.schedule, profile.profile)
+      const outcome = await stepDo(step, `meal-retry-admit-${attempt}`, () =>
+        store.admitMealRetry({
+          ...lease(),
+          identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: cutoff,
+          rejection: timezoneChanged ? "timezone-changed" : issues.length ? "invalid-schedule" : undefined,
+        }),
+      )
+      if (outcome === "admitted") return { profile, week: { weekStart: original.weekStart, weekEnd }, cutoff }
+      if (outcome === "profile-changed") continue
+      rejection = outcome
+      break
+    }
+  } catch {
+    logRuntime(env, {
+      workflow: generationId,
+      event: "meal-retry-entry",
+      outcome: "failed",
+      failureCategory: "transport",
+    })
+  }
+  if (rejection === "stale" || rejection === "used") return null
+  const outcome = await stepDo(step, "meal-retry-settle-rejection", () => store.rejectMealRetry(identity, rejection))
+  if (outcome !== "stale" && outcome !== "used")
+    await notify(env, step, chatId, mealRetryNotice(outcome), "meal-retry-notify-rejection")
+  return null
+}
+
+/** Keeps relative wording anchored to the original command when a retry happens on a later date. */
+function retryDateReference(payload: MealPlanningWorkflowParams): string {
+  if (!payload.retry) return ""
+  const timezone = payload.retry.week.timezone
+  const localDate = localDateAt(payload.invokedAtMs, timezone)
+  return `Original request local date: ${localDate} (${timezone}). Interpret relative dates in the original request from this local date.\n`
+}
+
+/** Publishes one durable, owner-scoped offer for an exhausted initial generation. */
+async function offerMealRetry(
+  env: Env,
+  step: WorkflowStep,
+  event: WorkflowEvent<MealPlanningWorkflowParams>,
+  store: MealPlanningStore,
+  week: ResolvedPlanningWeek & { timezone: string },
+  cutoff: string | undefined,
+  noticeStep: string,
+): Promise<boolean> {
+  const { chatId, userId, telegramMessageId, telegramUpdateId, requestText, invokedAtMs, retry } = event.payload
+  if (!userId) {
+    await notify(env, step, chatId, MEAL_RETRY_RESUBMIT_NOTICE, noticeStep)
+    return false
+  }
+  const pinned = retry?.week ?? week
+  const deadline = cutoff ?? pinned.weekEnd
+  const offer = await stepDo(step, "meal-retry-prepare-offer", async () => ({
+    token: crypto.randomUUID(),
+    expiresAt: new Date(Math.min(Date.now() + MEAL_RETRY_LIFETIME_MS, Date.parse(deadline))).toISOString(),
+  }))
+  let armed: Awaited<ReturnType<MealPlanningStore["armMealRetry"]>>
+  try {
+    armed = await stepDo(step, "meal-retry-arm-offer", () =>
+      store.armMealRetry({
+        ...offer,
+        generationId: event.instanceId,
+        request: { chatId, userId, telegramMessageId, telegramUpdateId, requestText, invokedAtMs, week: pinned },
+        weekCutoff: deadline,
+      }),
+    )
+  } catch {
+    logRuntime(env, {
+      workflow: event.instanceId,
+      event: "meal-retry-offer",
+      outcome: "failed",
+      failureCategory: "storage",
+    })
+    await notify(env, step, chatId, MEAL_RETRY_RESUBMIT_NOTICE, noticeStep)
+    return false
+  }
+  if (armed === "stale") return false
+  if (armed === "week-closed") {
+    await notify(env, step, chatId, MEAL_RETRY_WEEK_CLOSED, noticeStep)
+    return false
+  }
+  const deliver = async (withButton: boolean) => {
+    const status = await store.mealRetryDeliveryStatus(chatId, event.instanceId, offer.token)
+    if (status === "stale") return
+    const telegram = createTelegramClient(env.TELEGRAM_BOT_TOKEN)
+    if (status === "week-closed") await telegram.sendMessage(chatId, MEAL_RETRY_WEEK_CLOSED)
+    else if (withButton)
+      await telegram.sendMessage(chatId, MEAL_RETRY_OFFER, {
+        replyMarkup: {
+          inline_keyboard: [[{ text: "Retry", callback_data: `${MEAL_RETRY_CALLBACK_PREFIX}${offer.token}` }]],
+        },
+      })
+    else await telegram.sendMessage(chatId, MEAL_RETRY_RESUBMIT_NOTICE)
+  }
+  try {
+    await step.do(noticeStep, () => deliver(true))
+  } catch {
+    logRuntime(env, {
+      workflow: event.instanceId,
+      event: "meal-retry-offer",
+      outcome: "failed",
+      failureCategory: "delivery",
+    })
+    await step.do(`${noticeStep}-fallback`, () => deliver(false))
+  }
+  return true
 }
 
 /**
@@ -578,7 +753,7 @@ async function extractInitialWeekContext(
       )
       const response = await provider.generate({
         messages: [
-          { role: "system", text: renderWeekContextExtractionPrompt(context) },
+          { role: "system", text: `${retryDateReference(event.payload)}${renderWeekContextExtractionPrompt(context)}` },
           { role: "user", text: event.payload.requestText || "/mealplan" },
         ],
         tools: [
@@ -783,11 +958,13 @@ async function runPlanningSession(
     logAgentSession(env, event.instanceId, session)
     if (!session.completed || !session.terminal) {
       const reason = session.failureReason ?? "missing-terminal"
-      const message =
-        reason === "provider-turn-limit" || reason === "tool-call-limit"
-          ? MEAL_PLANNING_ATTEMPTS_EXHAUSTED
-          : MEAL_PLANNING_INCOMPLETE
-      await notify(env, step, event.payload.chatId, message, `${notifyPrefix}-session-incomplete-${reason}`)
+      const noticeStep = `${notifyPrefix}-session-incomplete-${reason}`
+      const exhausted =
+        reason === "provider-turn-limit" || reason === "tool-call-limit" || reason === "missing-required-handoff"
+      if (!options.isRevision && exhausted)
+        return { outcome: { kind: "exhausted", noticeStep }, usage, decisionsCostUsd }
+      const message = exhausted ? MEAL_REVISION_ATTEMPTS_EXHAUSTED : MEAL_PLANNING_INCOMPLETE
+      await notify(env, step, event.payload.chatId, message, noticeStep)
       return { outcome: { kind: "abandoned" }, usage, decisionsCostUsd }
     }
     const terminal = session.terminal
@@ -810,7 +987,9 @@ async function runPlanningSession(
       return { outcome: { kind: "week_context_updated", update: terminal.update }, usage, decisionsCostUsd }
     return { outcome: { kind: "proposed", propose: terminal }, usage, decisionsCostUsd }
   }
-  await notify(env, step, event.payload.chatId, MEAL_PLANNING_ATTEMPTS_EXHAUSTED, `${notifyPrefix}-session-exhausted`)
+  const noticeStep = `${notifyPrefix}-session-exhausted`
+  if (!options.isRevision) return { outcome: { kind: "exhausted", noticeStep }, usage, decisionsCostUsd }
+  await notify(env, step, event.payload.chatId, MEAL_REVISION_ATTEMPTS_EXHAUSTED, noticeStep)
   return { outcome: { kind: "abandoned" }, usage, decisionsCostUsd }
 }
 

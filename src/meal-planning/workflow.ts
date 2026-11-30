@@ -2,13 +2,17 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import type { Env } from "../core/types"
 import type { MealPlanningLiveEvent } from "./agent-workflow"
 import { runAgentCenteredMealPlanningWorkflow, runMealPlanningEditWorkflow } from "./agent-workflow"
+import type { MealRetryIdentity, MealRetryRequest } from "./retry-store"
 
 export interface MealPlanningWorkflowParams {
   chatId: string
   telegramMessageId: number
   requestText: string
-  /** Captured by the webhook at `/mealplan`; week resolution never calls `Date.now()` inside the workflow (replay-safe). */
+  /** Original Telegram command timestamp, stable across redelivery and retry. */
   invokedAtMs: number
+  telegramUpdateId?: number
+  userId?: string
+  retry?: { identity: MealRetryIdentity; week: MealRetryRequest["week"] }
   edit?: { planInstanceId: string; userId: string; feedback: MealPlanningLiveEvent }
 }
 

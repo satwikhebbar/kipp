@@ -105,3 +105,9 @@ function weekEndMillis(monday: string, timezone: string, includesSunday: boolean
   if (end === null) throw new Error(`cannot resolve week end for ${lastDay}`)
   return end + SCHOOL_DAY_END_OFFSET_MS
 }
+
+/** Computes the current schedule's end for an already-pinned Monday. */
+export function pinnedPlanningWeekEnd(weekStart: string, timezone: string, schedule: MealSchedule): string {
+  const monday = localDateAt(Date.parse(weekStart), timezone)
+  return new Date(weekEndMillis(monday, timezone, schedule.days.includes("Sun"))).toISOString()
+}

@@ -5,6 +5,7 @@ import {
   decodeCompletionRejectedIds,
   decodeCompletionWeeklyExceptions,
 } from "./completion"
+import { createD1MealRetryStore, createMemoryMealRetryStore, type MealRetryStore } from "./retry-store"
 import { normalizeLegacyMealSchedule } from "./schedule"
 import type {
   CustomPolicy,
@@ -274,6 +275,8 @@ export interface CreateActivePlanInput {
   chatId: string
   weekStart: string
   weekEnd: string
+  /** A retry must also commit before the end of its original planning week. */
+  retryWeekCutoff?: string
   timezone: string
   /** The exact schedule captured before planning and used to evaluate `candidate`. */
   schedule: MealSchedule
@@ -375,7 +378,7 @@ export interface MealCompletionTarget {
 }
 
 /** The typed meal-planning store surface. The D1 and in-memory implementations share the same invariants. */
-export interface MealPlanningStore {
+export interface MealPlanningStore extends MealRetryStore {
   loadOrCreateProfile(chatId: string): Promise<StoredMealProfile>
   claimDueMealCompletion(seen: ReadonlySet<string>): Promise<MealCompletionTarget | null>
   completeEligibleMealPlan(target: MealCompletionTarget): Promise<CompletionCounts | null>
@@ -451,6 +454,7 @@ export interface InMemoryMealPlanningBacking {
   settingsLaunches?: Map<string, MiniAppSettingsLaunchRecord>
   initDataFingerprints?: Map<string, string>
   generations?: Map<string, MealPlanGenerationRecord>
+  retries?: Parameters<typeof createMemoryMealRetryStore>[0]
   completedPlans?: Set<string>
   completionCursor?: MealCompletionTarget
 }
@@ -1105,6 +1109,7 @@ function mealPlanFromRow(row: Record<string, unknown>): ActivePlanRecord {
  */
 export function createMealPlanningStore(db: D1Database): MealPlanningStore {
   return {
+    ...createD1MealRetryStore(db),
     async claimDueMealCompletion(seen) {
       const cursor = await db
         .prepare("SELECT week_end, plan_id, revision FROM meal_plan_completion_cursor WHERE singleton = ?")
@@ -1340,6 +1345,8 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
 
     async createActivePlan(input) {
       assertVersionCostIsValid(input.usage)
+      const cutoff =
+        input.retryWeekCutoff && input.retryWeekCutoff < input.weekEnd ? input.retryWeekCutoff : input.weekEnd
       const attemptId = crypto.randomUUID()
       const createdPlan =
         "SELECT plan_id, chat_id, created_at FROM meal_plan WHERE plan_id = ? AND write_attempt_id = ?"
@@ -1378,7 +1385,7 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
             JSON.stringify(input.weeklyInventory),
             JSON.stringify(input.weeklyExceptions),
             attemptId,
-            input.weekEnd,
+            cutoff,
             input.chatId,
             input.profileConfigurationVersion ?? null,
             input.profileConfigurationVersion ?? null,
@@ -1448,7 +1455,7 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
           .bind(
             ...proof,
             input.chatId,
-            input.weekEnd,
+            cutoff,
             input.chatId,
             input.generationId,
             input.chatId,
@@ -2301,6 +2308,7 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
   if (!backing.settingsLaunches) backing.settingsLaunches = new Map()
   if (!backing.initDataFingerprints) backing.initDataFingerprints = new Map()
   if (!backing.generations) backing.generations = new Map()
+  if (!backing.retries) backing.retries = new Map()
   const reviewContexts = backing.reviewContexts
   const sessions = backing.sessions
   const settingsLaunches = backing.settingsLaunches
@@ -2349,6 +2357,7 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
   }
 
   return {
+    ...createMemoryMealRetryStore(backing.retries, generations, backing.profiles),
     async claimDueMealCompletion(seen) {
       const due = [...backing.plans.values()]
         .filter((plan) => !seen.has(plan.planId) && eligiblePlan(plan))
@@ -2465,7 +2474,8 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
       assertVersionCostIsValid(input.usage)
       throwIfFailing("createActivePlan")
       const now = nowIso()
-      if (input.weekEnd <= now) throw new PlanWeekClosedError()
+      if (input.weekEnd <= now || (input.retryWeekCutoff && input.retryWeekCutoff <= now))
+        throw new PlanWeekClosedError()
       const profile = backing.profiles.get(input.chatId)
       if (!profile) throw new Error(`meal_profile row missing for chat ${input.chatId}`)
       if (
