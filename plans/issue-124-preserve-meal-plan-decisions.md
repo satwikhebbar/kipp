@@ -30,3 +30,7 @@ One implementation iteration covers the prompt, comparison, and tests. Extend `s
 - Exercise the existing one-cell revision patch path with two different patches. Check that removing a change from the second patch restores the active-plan meal and appears in the comparison. Include an inherited outcome and a changed outcome or rationale, with a semantic failure still reported separately. Verify terminal proposal and existing scope checks with these tool results.
 - Exercise additions, removals, and an equal-name preparation or ingredient change. Use a broad fixture to check deterministic truncation, preserved counts, and the serialized byte cap. Record the one-cell and broad incremental input estimates from the captured tool output without a live provider dependency.
 - Run `pnpm check` and `pnpm test:integration`. The integration suite uses fake external services to exercise the workflow's existing agent contracts.
+
+## Measured comparison sizes
+
+The one-cell fixture produced 166 UTF-8 bytes, approximately 42–56 tokens at three to four bytes per token. The broad 30-cell fixture with one policy addition produced 925 bytes, approximately 231–309 tokens. The one-cell tool message, including its existing failures and measurements, was 1,162 bytes. Each subsequent provider request carries any earlier tool messages in its existing history, including each prior comparison. The prompt estimate above applies on each request. These are byte-based estimates, not model-tokenizer measurements.
