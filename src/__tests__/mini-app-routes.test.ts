@@ -487,6 +487,73 @@ describe("Mini App HTTP boundary", () => {
     }
   })
 
+  it("preserves malformed stored rule lists until an explicit valid correction", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(FAKE_NOW)
+    try {
+      const { d1, testEnv, token } = await authenticatedPlanFixture("plan-invalid-lists", "2026-09-21", "2026-09-26")
+      const policies = [
+        { id: "object", label: "Object", scope: "persistent", value: "Object policy", rules: { unknown: true } },
+        { id: "null", label: "Null", scope: "persistent", value: "Null policy", rules: null },
+      ]
+      await d1
+        .prepare("UPDATE meal_profile SET custom_policies_json = ? WHERE chat_id = ?")
+        .bind(JSON.stringify(policies), "chat-42")
+        .run()
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
+      const url = "https://kipp.example/mini-app/api/profile"
+      const read = async () =>
+        (await (await miniAppRoutes.fetch(new Request(url, { headers }), testEnv)).json()) as {
+          configurationVersion: number
+          profile: MealProfile
+          customPolicies: typeof policies
+          schedule: MealSchedule
+          eligibleEstablishedMeals: Record<string, string[]>
+          location: unknown
+        }
+      const initial = await read()
+      expect(initial.customPolicies).toEqual(policies)
+      const profile = initial.profile
+      const body = {
+        expectedVersion: initial.configurationVersion,
+        profile: {
+          dietaryExclusions: profile.dietaryExclusions,
+          foodPreferences: profile.foodPreferences,
+          allowNewFoods: profile.allowNewFoods,
+          sensoryGuidelines: profile.sensoryGuidelines,
+          morningCookingBudgetMinutes: profile.morningCookingBudgetMinutes,
+          priorNightPrepAllowed: profile.priorNightPrepAllowed,
+          pantryBaseline: profile.pantryBaseline,
+        },
+        customPolicies: initial.customPolicies,
+        schedule: initial.schedule,
+        eligibleEstablishedMeals: initial.eligibleEstablishedMeals,
+        location: initial.location,
+      }
+      const put = (value: unknown) =>
+        miniAppRoutes.fetch(new Request(url, { method: "PUT", headers, body: JSON.stringify(value) }), testEnv)
+      expect((await put(body)).status).toBe(400)
+      expect((await read()).customPolicies).toEqual(policies)
+      const fixed = policies.map((policy) => ({
+        ...policy,
+        rules: [
+          {
+            id: "default",
+            type: "free-form",
+            instruction: policy.value,
+            onFailure: "block",
+            onUncertainty: "block",
+            onTradeOff: "warn",
+          },
+        ],
+      }))
+      expect((await put({ ...body, customPolicies: fixed })).status).toBe(200)
+      expect((await read()).customPolicies).toEqual(fixed)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("rejects strict, oversized, and client-owner profile writes", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(FAKE_NOW)
@@ -855,6 +922,59 @@ describe("Mini App HTTP boundary", () => {
     submit()
     await settle()
     expect(state.customPolicies[0].rules).toEqual([corrected, { ...missing, parameters: { maxAppearances: 4 } }])
+    const malformedObject = { unexpected: "stored" }
+    state = {
+      ...state,
+      configurationVersion: state.configurationVersion + 1,
+      customPolicies: [
+        { ...typed, rules: malformedObject as unknown as unknown[] },
+        {
+          id: "null-rules",
+          label: "Null rules",
+          scope: "persistent",
+          value: "Keep it simple",
+          rules: null as unknown as unknown[],
+        },
+      ],
+    }
+    click('button[data-action="reload"]')
+    await settle()
+    expect(app?.querySelector(".settings-form")).not.toBeNull()
+    const listEditors = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+      value: string
+    }>
+    expect(listEditors).toHaveLength(2)
+    expect(JSON.parse(listEditors[0].value)).toEqual(malformedObject)
+    expect(JSON.parse(listEditors[1].value)).toBeNull()
+    submit()
+    await settle()
+    expect(submissions.at(-1)?.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
+    expect(state.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
+    const listsToFix = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+      value: string
+    }>
+    listsToFix[0].value = "["
+    submit()
+    await settle()
+    const afterInvalidJson = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+      value: string
+    }>
+    expect(afterInvalidJson[0].value).toBe("[")
+    afterInvalidJson[0].value = JSON.stringify([corrected])
+    afterInvalidJson[1].value = JSON.stringify([
+      {
+        id: "default",
+        type: "free-form",
+        instruction: "Keep it simple",
+        onFailure: "block",
+        onUncertainty: "block",
+        onTradeOff: "warn",
+      },
+    ])
+    submit()
+    await settle()
+    expect(state.customPolicies[0].rules).toEqual([corrected])
+    expect(state.customPolicies[1].rules).toMatchObject([{ type: "free-form", instruction: "Keep it simple" }])
   })
 
   it("edits and reloads household settings from a settings-only Mini App launch", async () => {
