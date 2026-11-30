@@ -560,6 +560,53 @@ describe("bounded meal-planning agent session", () => {
     expect(result.terminal?.kind).toBe("needs_clarification")
   })
 
+  it("returns actionable alias feedback and rejects an invalid alias at proposal", async () => {
+    const poha = fixtureDefinition("poha", "breakfast", ["flattened rice"])
+    const ctx = context({
+      profile: {
+        ...context().profile,
+        mealDefinitions: [...FIXTURE_DEFINITIONS.filter((item) => item.id !== poha.id), poha],
+        pantryBaseline: ["wheat flour", "rice", "flattened rice (poha)"],
+      },
+    })
+    const selection = selectionCandidate(passingCandidate())
+    selection.grid.Mon.breakfast = { mealDefinitionId: poha.id, ingredientAliasesUsed: { poha: "flattened rice" } }
+    const wire = mealPlanSelectionCandidateToWire(selection)
+    const provider = providerWith(
+      { toolCalls: [call("evaluate", "evaluate_meal_plan", wire)], usage: { inputTokens: 0, outputTokens: 0 } },
+      evaluateResponse(passingCandidate()),
+      proposeResponse({ candidate: wire }),
+      clarifyResponse({
+        message: "Please clarify the ingredient.",
+        reasonCodes: ["invalid_ingredient_alias"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], { context: ctx })
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(JSON.stringify(evaluation)).toContain("flattened rice (poha)")
+    expect(JSON.stringify(evaluation)).toContain("may be used in full")
+    const proposal = result.messages.find((message) => message.role === "tool" && message.name === "propose_plan")
+    expect(proposal).toMatchObject({
+      output: { ok: false, rejectionCodes: expect.arrayContaining(["invalid_ingredient_alias"]) },
+    })
+  })
+
+  it("identifies an exact duplicate alias source in wire input", () => {
+    const wire = mealPlanSelectionCandidateToWire(selectionCandidate(passingCandidate()))
+    const selection = wire.days
+      .find((day) => day.day === "Mon")
+      ?.cells.find((cell) => cell.slot === "breakfast")?.selection
+    if (!selection) throw new Error("missing breakfast selection")
+    selection.ingredientAliasesUsed = [
+      { availableIngredient: "poha", definitionIngredient: "rice" },
+      { availableIngredient: "poha", definitionIngredient: "wheat flour" },
+    ]
+    expect(() => mealPlanSelectionCandidateFromWire(wire, [])).toThrow('duplicate availableIngredient "poha"')
+  })
+
   it.each([
     ["unsuitable", "packed_slot_semantically_unsuitable"],
     ["unverifiable", "packed_slot_unverified"],
@@ -1650,6 +1697,40 @@ describe("bounded meal-planning agent session", () => {
       expect(result.terminal.candidate.grid.Mon.breakfast.dish).toBe("poha")
       expect(result.terminal.candidate.grid.Tue.breakfast).toBe(base.grid.Tue.breakfast)
       expect(result.terminal.candidate.easyBuys).toEqual(base.easyBuys)
+    }
+  })
+
+  it("uses an active plan easy buy for a revision alias and preserves omitted cells", async () => {
+    const base = { ...passingCandidate(), easyBuys: ["poha"] }
+    const poha = fixtureDefinition("poha", "breakfast", ["flattened rice"])
+    const ctx = context({
+      request: { kind: "revision", text: "Use poha on Monday" },
+      feedbackItems: [{ id: "tg-1", text: "Use poha on Monday", scope: { day: "Mon", slot: "breakfast" } }],
+      recentPlan: base.grid,
+      profile: {
+        ...context().profile,
+        mealDefinitions: [...FIXTURE_DEFINITIONS.filter((item) => item.id !== poha.id), poha],
+      },
+    })
+    const reference = mealSessionReferences(ctx).byId.get(poha.id)
+    if (!reference) throw new Error("missing poha reference")
+    const patch = {
+      grid: { Mon: { breakfast: { mealDefinitionId: reference, ingredientAliasesUsed: { poha: "flattened rice" } } } },
+    }
+    const provider = providerWith(
+      evaluatePatchResponse(patch),
+      proposeResponse({ candidate: mealPlanSelectionPatchToWire(patch) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "Use poha on Monday" }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(feedbackDecisions().client),
+    })
+    expect(result.terminal).toMatchObject({ kind: "propose_plan" })
+    if (result.terminal?.kind === "propose_plan") {
+      expect(result.terminal.candidate.grid.Mon.breakfast.items).toEqual(["poha"])
+      expect(result.terminal.candidate.grid.Tue.breakfast).toEqual(base.grid.Tue.breakfast)
+      expect(result.terminal.candidate.easyBuys).toEqual(["poha"])
     }
   })
 

@@ -2058,12 +2058,49 @@ describe("structured meal hydration", () => {
     expect(result.failures.find((failure) => failure.code === "invalid_ingredient_alias")?.detail).toContain(
       '"flattened rice (poha)"',
     )
+    const withoutAlias = { ...selection, grid: { Mon: { breakfast: { mealDefinitionId: poha.id } } } }
+    expect(hydrateMealPlan(withoutAlias, context).failures.map((failure) => failure.code)).toContain(
+      "required_ingredient_unavailable",
+    )
+    const fullAlias = {
+      ...selection,
+      grid: {
+        Mon: {
+          breakfast: {
+            mealDefinitionId: poha.id,
+            ingredientAliasesUsed: { "flattened rice (poha)": "flattened rice" },
+          },
+        },
+      },
+    }
+    expect(hydrateMealPlan(fullAlias, context).candidate?.grid.Mon.breakfast.items).toEqual(["flattened rice (poha)"])
     context.profile.pantryBaseline = ["flattened rice"]
     expect(hydrateMealPlan(selection, context).failures[0].detail).toContain("remove the alias")
     expect(
       hydrateMealPlan({ ...selection, grid: { Mon: { breakfast: { mealDefinitionId: poha.id } } } }, context).candidate
         ?.grid.Mon.breakfast.items,
     ).toEqual(["flattened rice"])
+  })
+
+  it.each(["\u0085", "\u2028", "\u2029"])("suppresses unsafe spelling hints containing %s", (separator) => {
+    const poha = { ...definition, requiredIngredients: [`flattened${separator}rice`] }
+    const context = baseContext({
+      profile: { ...SEED_PROFILE, mealDefinitions: [poha], pantryBaseline: [`flattened${separator}rice`] },
+      weeklyInventory: { items: [], notes: [] },
+    })
+    const selection = {
+      grid: {
+        Mon: { breakfast: { mealDefinitionId: poha.id, ingredientAliasesUsed: { poha: `flattened${separator}rice` } } },
+      },
+      easyBuys: [],
+      policyOutcomes: {},
+    }
+    const detail = () => hydrateMealPlan(selection, context).failures[0].detail
+    expect(detail()).not.toContain("target is already available")
+    context.profile.pantryBaseline = [`flattened${separator}rice (poha)`]
+    expect(detail()).not.toContain("available entry")
+    context.profile.pantryBaseline = ["चिवड़ा (poha)"]
+    expect(detail()).toContain('"चिवड़ा (poha)"')
   })
 
   it("does not suggest ambiguous or explicitly unavailable parenthetical entries", () => {
@@ -2142,7 +2179,9 @@ describe("structured meal hydration", () => {
       slot: "breakfast",
       detail: expect.stringContaining("already mapped"),
     })
-    expect(evaluate({ first: "wheat flour", FIRST: "wheat flour" })[0].detail).toContain("already mapped")
+    const twoTargets = { ...definition, requiredIngredients: ["wheat flour", "rice"] }
+    context.profile.mealDefinitions = [twoTargets]
+    expect(evaluate({ first: "wheat flour", FIRST: "rice" })[0].detail).toContain("source is already used")
   })
 
   it("accepts the pantry rava alias for Upma's semolina ingredient", () => {

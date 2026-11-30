@@ -17,6 +17,10 @@ import type {
 const MAX_HINT_LENGTH = 120
 const FIRST_PRINTABLE_ASCII = 32
 const DELETE_CHARACTER = 127
+const FIRST_C1_CONTROL = 0x80
+const LAST_C1_CONTROL = 0x9f
+const LINE_SEPARATOR = 0x2028
+const PARAGRAPH_SEPARATOR = 0x2029
 
 /** Check whether an ingredient spelling is safe to include in feedback. */
 function safeHint(value: string): boolean {
@@ -24,7 +28,13 @@ function safeHint(value: string): boolean {
     value.length <= MAX_HINT_LENGTH &&
     [...value].every((character) => {
       const code = character.charCodeAt(0)
-      return code >= FIRST_PRINTABLE_ASCII && code !== DELETE_CHARACTER
+      return (
+        code >= FIRST_PRINTABLE_ASCII &&
+        code !== DELETE_CHARACTER &&
+        !(code >= FIRST_C1_CONTROL && code <= LAST_C1_CONTROL) &&
+        code !== LINE_SEPARATOR &&
+        code !== PARAGRAPH_SEPARATOR
+      )
     })
   )
 }
