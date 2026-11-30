@@ -113,7 +113,16 @@ export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolic
     if (!previous) {
       result.push(policy)
     } else if (policy.value !== previous.value) {
-      if (policy.rules !== undefined && JSON.stringify(policy.rules) !== JSON.stringify(previous.rules)) return null
+      if (policy.rules !== undefined) {
+        const requestedRules = z.array(policyRuleSchema).safeParse(policy.rules)
+        const previousRules = z.array(policyRuleSchema).safeParse(previous.rules)
+        if (
+          !requestedRules.success ||
+          !previousRules.success ||
+          JSON.stringify(requestedRules.data) !== JSON.stringify(previousRules.data)
+        )
+          return null
+      }
       result.push({ ...policy, rules: [freeFormRule(policy.value)] })
     } else {
       result.push({

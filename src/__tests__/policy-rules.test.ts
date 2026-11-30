@@ -43,6 +43,10 @@ describe("typed policy settings", () => {
     expect(mergePolicyEdits([mapped], [{ ...seed, label: "New title" }])?.[0].rules).toEqual(mapped.rules)
     const edited = { ...seed, value: "Use more variety" }
     expect(mergePolicyEdits([mapped], [edited])?.[0].rules).toEqual([freeFormRule(edited.value)])
+    const reordered = mapped.rules?.map((rule) => Object.fromEntries(Object.entries(rule).reverse()))
+    expect(mergePolicyEdits([mapped], [{ ...edited, rules: reordered as typeof mapped.rules }])?.[0].rules).toEqual([
+      freeFormRule(edited.value),
+    ])
     expect(mergePolicyEdits([mapped], [{ ...edited, rules: [freeFormRule("conflicting")] }])).toBeNull()
     const replaced = mergePolicyEdits([mapped], [{ ...seed, rules: [freeFormRule(seed.value)] }])?.[0]
     expect(replaced && adaptLegacyPolicy(replaced).rules).toEqual([freeFormRule(seed.value)])
