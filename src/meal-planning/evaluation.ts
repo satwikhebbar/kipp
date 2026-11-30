@@ -149,7 +149,7 @@ export function evaluateMealPlanSelectionPatch(
     }
   }
   const candidate = reconcileEasyBuys(
-    { ...hydration.candidate, policyOutcomes: { ...inherited, ...(patch.policyOutcomes ?? {}) } },
+    { ...hydration.candidate, policyOutcomes: patch.policyOutcomes ?? inherited },
     context,
   )
   return { ...hydration, candidate, evaluation: evaluateMealPlan(candidate, context) }

@@ -44,47 +44,49 @@ describe("easy-buy classifier", () => {
     [{ type: "choice", choice: "uncertain", probabilities: { uncertain: 0.99 } }, "uncertain"],
     [{ type: "choice", choice: "contradicted", probabilities: { contradicted: 0.55 } }, "uncertain"],
     [{ type: "choice", choice: "supported" }, "uncertain"],
-  ] as const)("classifies typed clarification with affirmative evidence: %s", async (answer, verdict) => {
-    const questionsSeen: unknown[] = []
-    const decisions: DecisionsClient = {
-      async decide({ questions }) {
-        questionsSeen.push(questions)
-        return {
-          id: "id",
-          model: "model",
-          provider: "provider",
-          answers: { persistent_policy_0: answer },
-          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-        }
-      },
-    }
-    const result = await createEasyBuyClassifier(decisions).classify(
-      [],
-      [],
-      [
-        {
-          policyId: "variety",
-          ruleId: "default",
-          label: "Variety",
-          value: "Only repeat favourites",
-          outcome: "needs-clarification",
-          rationale: "unsure",
-          easyBuys: [],
-          weeklyInventory: { items: [], notes: [] },
-          priorWeekPlanCells: [],
-          planCells: [],
-          favouriteMarkers: { paratha: false },
+  ] as const)("classifies typed claims with affirmative evidence: %s", async (answer, verdict) => {
+    for (const outcome of ["needs-clarification", "satisfied", "trade-off"] as const) {
+      const questionsSeen: unknown[] = []
+      const decisions: DecisionsClient = {
+        async decide({ questions }) {
+          questionsSeen.push(questions)
+          return {
+            id: "id",
+            model: "model",
+            provider: "provider",
+            answers: { persistent_policy_0: answer },
+            usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+          }
         },
-      ],
-    )
-    expect(result.typedPolicyResults).toMatchObject([{ policyId: "variety", ruleId: "default", verdict }])
-    expect(questionsSeen[0]).toMatchObject({
-      persistent_policy_0: {
-        type: "choice",
-        criteria: { supported: expect.any(String), contradicted: expect.any(String), uncertain: expect.any(String) },
-        instructions: { favouriteMarkers: { paratha: false } },
-      },
-    })
+      }
+      const result = await createEasyBuyClassifier(decisions).classify(
+        [],
+        [],
+        [
+          {
+            policyId: "variety",
+            ruleId: "default",
+            label: "Variety",
+            value: "Only repeat favourites",
+            outcome,
+            rationale: "unsure",
+            easyBuys: [],
+            weeklyInventory: { items: [], notes: [] },
+            priorWeekPlanCells: [],
+            planCells: [],
+            favouriteMarkers: { paratha: false },
+          },
+        ],
+      )
+      expect(result.typedPolicyResults).toMatchObject([{ policyId: "variety", ruleId: "default", verdict }])
+      expect(questionsSeen[0]).toMatchObject({
+        persistent_policy_0: {
+          type: "choice",
+          criteria: { supported: expect.any(String), contradicted: expect.any(String), uncertain: expect.any(String) },
+          instructions: { favouriteMarkers: { paratha: false }, recordedOutcome: outcome },
+        },
+      })
+    }
   })
 
   it("accepts plain and roasted peanuts without an uncertain semantic decision", async () => {

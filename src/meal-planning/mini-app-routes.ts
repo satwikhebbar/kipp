@@ -442,7 +442,14 @@ miniAppRoutes.put("/mini-app/api/profile", async (c) => {
     if (parsed.data.expectedVersion !== current.configurationVersion)
       return jsonResponse({ error: "version_conflict" }, HTTP_STATUS.CONFLICT)
     const customPolicies = mergePolicyEdits(current.customPolicies, parsed.data.customPolicies)
-    if (!customPolicies) return jsonResponse({ error: "invalid_configuration" }, HTTP_STATUS.BAD_REQUEST)
+    if (!customPolicies)
+      return jsonResponse(
+        {
+          error: "invalid_configuration",
+          detail: "Policy instruction and rule edits conflict. Reload and choose how to resolve the policy changes.",
+        },
+        HTTP_STATUS.BAD_REQUEST,
+      )
     const profile = mergeEditableMealProfile(current.profile, parsed.data.profile)
     if (parsed.data.eligibleEstablishedMeals) {
       const requested = parsed.data.eligibleEstablishedMeals

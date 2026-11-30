@@ -928,9 +928,14 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       outboundService: async (request: Request) => {
         const url = new URL(request.url)
         if (url.hostname === "openrouter.ai" && url.pathname === "/api/alpha/decisions") {
-          const body = (await request.json()) as { questions?: Record<string, unknown> }
+          const body = (await request.json()) as { questions?: Record<string, { type?: string }> }
           const answers = Object.fromEntries(
-            Object.keys(body.questions ?? {}).map((id) => [id, { type: "noul", noul: 0.99 }]),
+            Object.entries(body.questions ?? {}).map(([id, question]) => [
+              id,
+              question.type === "choice"
+                ? { type: "choice", choice: "supported", probabilities: { supported: 0.99 } }
+                : { type: "noul", noul: 0.99 },
+            ]),
           )
           return Response.json({
             id: "gen-dec-fake",

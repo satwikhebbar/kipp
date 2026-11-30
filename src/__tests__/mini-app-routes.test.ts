@@ -768,213 +768,236 @@ describe("Mini App HTTP boundary", () => {
   })
 
   it("preserves typed rules during conflict recovery and exposes invalid rules for correction", async () => {
-    const { window } = parseHTML('<main id="app"></main>')
-    Object.defineProperty(window, "location", {
-      value: new URL("https://kipp.example/mini-app?launch=test"),
-      configurable: true,
-    })
-    Object.defineProperty(window, "Telegram", {
-      value: { WebApp: { initData: "signed", ready: vi.fn(), expand: vi.fn() } },
-      configurable: true,
-    })
-    const profile = JSON.parse(JSON.stringify(SEED_PROFILE)) as MealProfile
-    const schedule = JSON.parse(JSON.stringify(SEED_SCHEDULE)) as MealSchedule
-    type Policy = { id: string; label: string; scope: string; value: string; rules?: unknown[] }
-    const typed: Policy = {
-      id: "variety",
-      label: "Variety",
-      scope: "persistent",
-      value: "Variety",
-      rules: [
-        {
-          id: "limit",
-          type: "structured",
-          evaluator: "weekly-dish-limit-v1",
-          parameters: { maxAppearances: 2 },
-          onFailure: "block",
-          onUncertainty: "warn",
-        },
-      ],
-    }
-    let state = {
-      configurationVersion: 1,
-      profile,
-      schedule,
-      location: null,
-      eligibleEstablishedMeals: Object.fromEntries(schedule.slots.map((slot) => [slot.id, [] as string[]])),
-      customPolicies: [
-        typed,
-        { id: "legacy", label: "Legacy", scope: "persistent", value: "Avoid red dye" },
-      ] as Policy[],
-    }
-    const submissions: Array<{ expectedVersion: number; customPolicies: Policy[] }> = []
-    const fetchMock: typeof fetch = async (input, init) => {
-      const path = String(input)
-      if (path.startsWith("/mini-app/api/session"))
-        return new Response(JSON.stringify({ token: "session", scope: "settings" }), { status: 201 })
-      if (path === "/mini-app/api/profile" && init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)) as typeof state & { expectedVersion: number }
-        submissions.push(body)
-        if (body.expectedVersion !== state.configurationVersion) return new Response("{}", { status: 409 })
-        if (!mealProfileConfigurationRequestSchema.safeParse(body).success) return new Response("{}", { status: 400 })
-        state = { ...state, ...body, configurationVersion: state.configurationVersion + 1 }
+    const descriptors = Object.fromEntries(
+      ["location", "Telegram", "fetch"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    )
+    try {
+      const { window } = parseHTML('<main id="app"></main>')
+      Object.defineProperty(window, "location", {
+        value: new URL("https://kipp.example/mini-app?launch=test"),
+        configurable: true,
+      })
+      Object.defineProperty(window, "Telegram", {
+        value: { WebApp: { initData: "signed", ready: vi.fn(), expand: vi.fn() } },
+        configurable: true,
+      })
+      const profile = JSON.parse(JSON.stringify(SEED_PROFILE)) as MealProfile
+      const schedule = JSON.parse(JSON.stringify(SEED_SCHEDULE)) as MealSchedule
+      type Policy = { id: string; label: string; scope: string; value: string; rules?: unknown[] }
+      const typed: Policy = {
+        id: "variety",
+        label: "Variety",
+        scope: "persistent",
+        value: "Variety\r\nfor everyone",
+        rules: [
+          {
+            id: "limit",
+            type: "structured",
+            evaluator: "weekly-dish-limit-v1",
+            parameters: { maxAppearances: 2 },
+            onFailure: "block",
+            onUncertainty: "warn",
+          },
+        ],
+      }
+      let state = {
+        configurationVersion: 1,
+        profile,
+        schedule,
+        location: null,
+        eligibleEstablishedMeals: Object.fromEntries(schedule.slots.map((slot) => [slot.id, [] as string[]])),
+        customPolicies: [
+          typed,
+          { id: "legacy", label: "Legacy", scope: "persistent", value: "Avoid red dye" },
+        ] as Policy[],
+      }
+      const submissions: Array<{ expectedVersion: number; customPolicies: Policy[] }> = []
+      const fetchMock: typeof fetch = async (input, init) => {
+        const path = String(input)
+        if (path.startsWith("/mini-app/api/session"))
+          return new Response(JSON.stringify({ token: "session", scope: "settings" }), { status: 201 })
+        if (path === "/mini-app/api/profile" && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body)) as typeof state & { expectedVersion: number }
+          submissions.push(body)
+          if (body.expectedVersion !== state.configurationVersion) return new Response("{}", { status: 409 })
+          if (!mealProfileConfigurationRequestSchema.safeParse(body).success) return new Response("{}", { status: 400 })
+          state = { ...state, ...body, configurationVersion: state.configurationVersion + 1 }
+          return new Response(JSON.stringify(state))
+        }
         return new Response(JSON.stringify(state))
       }
-      return new Response(JSON.stringify(state))
-    }
-    const context = {
-      window,
-      document: window.document,
-      MutationObserver: window.MutationObserver,
-      Event: window.Event,
-      Response,
-      URL,
-      fetch: fetchMock,
-      localStorage: { getItem: () => null },
-    }
-    for (const match of MINI_APP_SHELL.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(match[1], context)
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
-    await settle()
-    const app = window.document.getElementById("app")
-    const click = (selector: string) =>
-      app?.querySelector(selector)?.dispatchEvent(new window.Event("click", { bubbles: true }))
-    const submit = () =>
-      app
-        ?.querySelector(".settings-form")
-        ?.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
-    state = {
-      ...state,
-      configurationVersion: 2,
-      customPolicies: [
-        {
-          ...typed,
-          rules: [
-            {
-              id: "limit",
-              type: "structured",
-              evaluator: "weekly-dish-limit-v1",
-              parameters: { maxAppearances: 3 },
-              onFailure: "block",
-              onUncertainty: "warn",
-            },
-          ],
-        },
-        state.customPolicies[1],
-      ],
-    }
-    ;(app?.querySelector('[data-setting="dietaryExclusions"]') as unknown as { value: string }).value = "sesame"
-    submit()
-    await settle()
-    click('button[data-action="reapply"]')
-    await settle()
-    expect(app?.textContent).not.toContain("Overlapping edits")
-    expect(submissions.at(-1)?.customPolicies[0].rules).toMatchObject([{ parameters: { maxAppearances: 3 } }])
-    const legacyRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][1]
-    legacyRow
-      ?.querySelector('button[data-action="add-limit-rule"]')
-      ?.dispatchEvent(new window.Event("click", { bubbles: true }))
-    submit()
-    await settle()
-    expect(submissions.at(-1)?.customPolicies[1].rules).toMatchObject([
-      { type: "free-form", instruction: "Avoid red dye" },
-      { type: "structured" },
-    ])
-    const singleRuleRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][0]
-    expect(
-      (singleRuleRow?.querySelector('button[data-action="remove-rule"]') as unknown as { disabled: boolean } | null)
-        ?.disabled,
-    ).toBe(true)
-    const unknown = {
-      id: "unknown",
-      type: "structured",
-      evaluator: "future-v2",
-      parameters: { maxAppearances: 2 },
-      onFailure: "block",
-      onUncertainty: "warn",
-    }
-    const missing = {
-      id: "missing",
-      type: "structured",
-      evaluator: "weekly-dish-limit-v1",
-      onFailure: "block",
-      onUncertainty: "block",
-    }
-    state = {
-      ...state,
-      configurationVersion: state.configurationVersion + 1,
-      customPolicies: [{ ...typed, rules: [unknown, missing] }],
-    }
-    click('button[data-action="reload"]')
-    await settle()
-    const editors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{ value: string }>
-    expect(editors).toHaveLength(2)
-    expect(JSON.parse(editors[0].value)).toEqual(unknown)
-    expect(JSON.parse(editors[1].value)).toEqual(missing)
-    submit()
-    await settle()
-    expect(submissions.at(-1)?.customPolicies[0].rules).toEqual([unknown, missing])
-    const corrected = { ...unknown, evaluator: "weekly-dish-limit-v1" }
-    const correctionEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{
-      value: string
-    }>
-    correctionEditors[0].value = JSON.stringify(corrected)
-    correctionEditors[1].value = JSON.stringify({ ...missing, parameters: { maxAppearances: 4 } })
-    submit()
-    await settle()
-    expect(state.customPolicies[0].rules).toEqual([corrected, { ...missing, parameters: { maxAppearances: 4 } }])
-    const malformedObject = { unexpected: "stored" }
-    state = {
-      ...state,
-      configurationVersion: state.configurationVersion + 1,
-      customPolicies: [
-        { ...typed, rules: malformedObject as unknown as unknown[] },
-        {
-          id: "null-rules",
-          label: "Null rules",
-          scope: "persistent",
-          value: "Keep it simple",
-          rules: null as unknown as unknown[],
-        },
-      ],
-    }
-    click('button[data-action="reload"]')
-    await settle()
-    expect(app?.querySelector(".settings-form")).not.toBeNull()
-    const listEditors = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
-      value: string
-    }>
-    expect(listEditors).toHaveLength(2)
-    expect(JSON.parse(listEditors[0].value)).toEqual(malformedObject)
-    expect(JSON.parse(listEditors[1].value)).toBeNull()
-    submit()
-    await settle()
-    expect(submissions.at(-1)?.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
-    expect(state.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
-    const listsToFix = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
-      value: string
-    }>
-    listsToFix[0].value = "["
-    submit()
-    await settle()
-    const afterInvalidJson = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
-      value: string
-    }>
-    expect(afterInvalidJson[0].value).toBe("[")
-    afterInvalidJson[0].value = JSON.stringify([corrected])
-    afterInvalidJson[1].value = JSON.stringify([
-      {
-        id: "default",
-        type: "free-form",
-        instruction: "Keep it simple",
+      const context = {
+        window,
+        document: window.document,
+        MutationObserver: window.MutationObserver,
+        Event: window.Event,
+        Response,
+        TextEncoder,
+        URL,
+        fetch: fetchMock,
+        localStorage: { getItem: () => null },
+      }
+      for (const match of MINI_APP_SHELL.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(match[1], context)
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+      await settle()
+      const app = window.document.getElementById("app")
+      const click = (selector: string) =>
+        app?.querySelector(selector)?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      const submit = () =>
+        app
+          ?.querySelector(".settings-form")
+          ?.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }))
+      state = {
+        ...state,
+        configurationVersion: 2,
+        customPolicies: [
+          {
+            ...typed,
+            rules: [
+              {
+                id: "limit",
+                type: "structured",
+                evaluator: "weekly-dish-limit-v1",
+                parameters: { maxAppearances: 3 },
+                onFailure: "block",
+                onUncertainty: "warn",
+              },
+            ],
+          },
+          state.customPolicies[1],
+        ],
+      }
+      ;(app?.querySelector('[data-setting="dietaryExclusions"]') as unknown as { value: string }).value = "sesame"
+      submit()
+      await settle()
+      click('button[data-action="reapply"]')
+      await settle()
+      expect(app?.textContent).not.toContain("Overlapping edits")
+      expect(submissions.at(-1)?.customPolicies[0].rules).toMatchObject([{ parameters: { maxAppearances: 3 } }])
+      expect(submissions.at(-1)?.customPolicies[0].value).toBe("Variety\r\nfor everyone")
+      click('button[data-action="add-policy"]')
+      const newPolicy = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+      newPolicy
+        ?.querySelector('button[data-action="add-free-rule"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      expect(app?.querySelectorAll('[data-rule="instruction"]')).toHaveLength(1)
+      expect(app?.querySelectorAll('[data-rule="raw"]')).toHaveLength(0)
+      ;[...(app?.querySelectorAll(".settings-policy") ?? [])]
+        .at(-1)
+        ?.querySelector('button[data-action="remove-policy"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      const legacyRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][1]
+      legacyRow
+        ?.querySelector('button[data-action="add-limit-rule"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      submit()
+      await settle()
+      expect(submissions.at(-1)?.customPolicies[1].rules).toMatchObject([
+        { type: "free-form", instruction: "Avoid red dye" },
+        { type: "structured" },
+      ])
+      const singleRuleRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][0]
+      expect(
+        (singleRuleRow?.querySelector('button[data-action="remove-rule"]') as unknown as { disabled: boolean } | null)
+          ?.disabled,
+      ).toBe(true)
+      const unknown = {
+        id: "unknown",
+        type: "structured",
+        evaluator: "future-v2",
+        parameters: { maxAppearances: 2 },
+        onFailure: "block",
+        onUncertainty: "warn",
+      }
+      const missing = {
+        id: "missing",
+        type: "structured",
+        evaluator: "weekly-dish-limit-v1",
         onFailure: "block",
         onUncertainty: "block",
-        onTradeOff: "warn",
-      },
-    ])
-    submit()
-    await settle()
-    expect(state.customPolicies[0].rules).toEqual([corrected])
-    expect(state.customPolicies[1].rules).toMatchObject([{ type: "free-form", instruction: "Keep it simple" }])
+      }
+      state = {
+        ...state,
+        configurationVersion: state.configurationVersion + 1,
+        customPolicies: [{ ...typed, rules: [unknown, missing] }],
+      }
+      click('button[data-action="reload"]')
+      await settle()
+      const editors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{ value: string }>
+      expect(editors).toHaveLength(2)
+      expect(JSON.parse(editors[0].value)).toEqual(unknown)
+      expect(JSON.parse(editors[1].value)).toEqual(missing)
+      submit()
+      await settle()
+      expect(submissions.at(-1)?.customPolicies[0].rules).toEqual([unknown, missing])
+      const corrected = { ...unknown, evaluator: "weekly-dish-limit-v1" }
+      const correctionEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{
+        value: string
+      }>
+      correctionEditors[0].value = JSON.stringify(corrected)
+      correctionEditors[1].value = JSON.stringify({ ...missing, parameters: { maxAppearances: 4 } })
+      submit()
+      await settle()
+      expect(state.customPolicies[0].rules).toEqual([corrected, { ...missing, parameters: { maxAppearances: 4 } }])
+      const malformedObject = { __invalidRulesJson: JSON.stringify([corrected]) }
+      state = {
+        ...state,
+        configurationVersion: state.configurationVersion + 1,
+        customPolicies: [
+          { ...typed, rules: malformedObject as unknown as unknown[] },
+          {
+            id: "null-rules",
+            label: "Null rules",
+            scope: "persistent",
+            value: "Keep it simple",
+            rules: null as unknown as unknown[],
+          },
+        ],
+      }
+      click('button[data-action="reload"]')
+      await settle()
+      expect(app?.querySelector(".settings-form")).not.toBeNull()
+      const listEditors = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+        value: string
+      }>
+      expect(listEditors).toHaveLength(2)
+      expect(JSON.parse(listEditors[0].value)).toEqual(malformedObject)
+      expect(JSON.parse(listEditors[1].value)).toBeNull()
+      submit()
+      await settle()
+      expect(submissions.at(-1)?.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
+      expect(state.customPolicies.map((policy) => policy.rules)).toEqual([malformedObject, null])
+      const listsToFix = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+        value: string
+      }>
+      listsToFix[0].value = "["
+      submit()
+      await settle()
+      const afterInvalidJson = [...(app?.querySelectorAll('[data-policy="rules-json"]') ?? [])] as unknown as Array<{
+        value: string
+      }>
+      expect(afterInvalidJson[0].value).toBe("[")
+      afterInvalidJson[0].value = JSON.stringify([corrected])
+      afterInvalidJson[1].value = JSON.stringify([
+        {
+          id: "default",
+          type: "free-form",
+          instruction: "Keep it simple",
+          onFailure: "block",
+          onUncertainty: "block",
+          onTradeOff: "warn",
+        },
+      ])
+      submit()
+      await settle()
+      expect(state.customPolicies[0].rules).toEqual([corrected])
+      expect(state.customPolicies[1].rules).toMatchObject([{ type: "free-form", instruction: "Keep it simple" }])
+    } finally {
+      for (const [key, descriptor] of Object.entries(descriptors)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+        else Reflect.deleteProperty(globalThis, key)
+      }
+    }
   })
 
   it("edits and reloads household settings from a settings-only Mini App launch", async () => {
@@ -1202,6 +1225,7 @@ describe("Mini App HTTP boundary", () => {
       MutationObserver: client.MutationObserver,
       Event: window.Event,
       Response,
+      TextEncoder,
       URL,
       fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
       localStorage: { getItem: () => null },
@@ -1900,6 +1924,7 @@ describe("Mini App HTTP boundary", () => {
       MutationObserver: client.MutationObserver,
       Event: window.Event,
       Response,
+      TextEncoder,
       URL,
       crypto: { randomUUID: () => "legacy-draft-id" },
       fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
@@ -2044,6 +2069,7 @@ describe("Mini App HTTP boundary", () => {
       MutationObserver: client.MutationObserver,
       Event: window.Event,
       Response,
+      TextEncoder,
       URL,
       fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
       setTimeout: (callback: () => void) => {
@@ -2287,6 +2313,7 @@ describe("Mini App HTTP boundary", () => {
         MutationObserver: window.MutationObserver,
         Event: window.Event,
         Response,
+        TextEncoder,
         URL,
         crypto: { randomUUID: () => `storage-error-id-${++uuid}` },
         fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
@@ -2369,6 +2396,7 @@ describe("Mini App HTTP boundary", () => {
       document: window.document,
       MutationObserver: client.MutationObserver,
       Response,
+      TextEncoder,
     })
 
     await client.fetch("/mini-app/api/plan")
@@ -2440,6 +2468,7 @@ describe("Mini App HTTP boundary", () => {
       MutationObserver: client.MutationObserver,
       Event: window.Event,
       Response,
+      TextEncoder,
       URL,
       fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
       localStorage: { getItem: () => null },
@@ -2519,6 +2548,7 @@ describe("Mini App HTTP boundary", () => {
       MutationObserver: client.MutationObserver,
       Event: window.Event,
       Response,
+      TextEncoder,
       URL,
       fetch: (...args: Parameters<typeof fetch>) => client.fetch(...args),
       localStorage: storage,

@@ -1118,7 +1118,14 @@ describe("bounded meal-planning agent session", () => {
           id: "id",
           model: "model",
           provider: "provider",
-          answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { type: "noul" as const, noul: 0.99 }])),
+          answers: Object.fromEntries(
+            Object.entries(questions).map(([id, question]) => [
+              id,
+              question.type === "choice"
+                ? { type: "choice" as const, choice: "supported", probabilities: { supported: 0.99 } }
+                : { type: "noul" as const, noul: 0.99 },
+            ]),
+          ),
           usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
         }
       },
@@ -1177,7 +1184,7 @@ describe("bounded meal-planning agent session", () => {
       async decide({ questions }) {
         const question = questions.persistent_policy_0
         const facts =
-          question?.type === "noul" && typeof question.instructions !== "string" ? question.instructions : {}
+          question?.type === "choice" && typeof question.instructions !== "string" ? question.instructions : {}
         const favourite = (facts.favouriteMarkers as Record<string, boolean>).paratha
         markers.push(favourite)
         return {
@@ -1187,7 +1194,13 @@ describe("bounded meal-planning agent session", () => {
           answers: Object.fromEntries(
             Object.keys(questions).map((id) => [
               id,
-              { type: "noul" as const, noul: id.startsWith("persistent_policy_") && !favourite ? 0.01 : 0.99 },
+              id.startsWith("persistent_policy_")
+                ? {
+                    type: "choice" as const,
+                    choice: favourite ? "supported" : "contradicted",
+                    probabilities: { [favourite ? "supported" : "contradicted"]: 0.99 },
+                  }
+                : { type: "noul" as const, noul: 0.99 },
             ]),
           ),
           usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },

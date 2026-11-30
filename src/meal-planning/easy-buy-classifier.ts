@@ -230,13 +230,14 @@ export function createEasyBuyClassifier(
         }
       })
       persistentPolicies.forEach((policy, index) => {
-        if (!policy.ruleId || policy.outcome !== "needs-clarification") return
+        if (!policy.ruleId) return
         questions[`persistent_policy_${index}`] = {
           type: "choice",
           instructions: {
             question:
-              "Assess this rule against the plan. Select uncertain whenever evidence is missing, ambiguous, or conflicting.",
+              "Assess the recorded outcome and rationale against the plan. For a trade-off, supported means affirmative evidence verifies the actual compromise and rationale. Select uncertain whenever evidence is missing, ambiguous, or conflicting.",
             policy: policy.value,
+            recordedOutcome: policy.outcome,
             rationale: policy.rationale,
             favouriteMarkers: policy.favouriteMarkers,
             planCells: policy.planCells,
@@ -245,9 +246,14 @@ export function createEasyBuyClassifier(
             easyBuys: policy.easyBuys,
           },
           criteria: {
-            supported: "Affirmative evidence shows the plan meets the rule.",
+            supported:
+              policy.outcome === "trade-off"
+                ? "Affirmative evidence verifies the recorded compromise and its rationale."
+                : "Affirmative evidence shows the plan meets the rule.",
             contradicted:
-              "Affirmative evidence shows a concrete violation, including a repeated dish marked not favourite when repetition requires a favourite.",
+              policy.outcome === "trade-off"
+                ? "Affirmative evidence disproves the recorded compromise or rationale, not merely that the rule is compromised."
+                : "Affirmative evidence shows a concrete violation, including a repeated dish marked not favourite when repetition requires a favourite.",
             uncertain:
               "Evidence is missing, ambiguous, or conflicting, so neither compliance nor violation can be established.",
           },
@@ -333,7 +339,7 @@ export function createEasyBuyClassifier(
         if (policy.ruleId) {
           let verdict: TypedPolicyClassification["verdict"] = "uncertain"
           let score: number | undefined
-          if (policy.outcome === "needs-clarification" && answer?.type === "choice") {
+          if (answer?.type === "choice") {
             const probability = answer.probabilities?.[answer.choice]
             if (typeof probability === "number" && Number.isFinite(probability) && probability >= 0 && probability <= 1)
               score = probability
@@ -343,16 +349,6 @@ export function createEasyBuyClassifier(
               score >= threshold
             )
               verdict = answer.choice
-          } else if (
-            policy.outcome !== "needs-clarification" &&
-            answer?.type === "noul" &&
-            Number.isFinite(answer.noul) &&
-            answer.noul >= 0 &&
-            answer.noul <= 1
-          ) {
-            score = answer.noul
-            if (score >= threshold) verdict = "supported"
-            else if (score <= 1 - threshold) verdict = "contradicted"
           }
           typedPolicyResults.push({
             policyId: policy.policyId,

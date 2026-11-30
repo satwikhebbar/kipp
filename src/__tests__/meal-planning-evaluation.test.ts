@@ -2438,6 +2438,9 @@ describe("structured meal hydration", () => {
     const evaluate = (snapshot: typeof ctx.recentPolicySnapshot) =>
       evaluateMealPlanSelectionPatch({ grid: {} }, base, { ...ctx, recentPolicySnapshot: snapshot })
     expect(evaluate([policy]).candidate?.policyOutcomes).toEqual(base.policyOutcomes)
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: {} }, base, ctx).candidate?.policyOutcomes,
+    ).toEqual({})
     expect(evaluate(undefined).candidate?.policyOutcomes).toEqual(base.policyOutcomes)
     expect(evaluate([{ ...policy, value: "Different instruction" }]).candidate?.policyOutcomes).toEqual({})
     expect(evaluate([{ ...policy, scope: "current_week" }]).candidate?.policyOutcomes).toEqual({})
