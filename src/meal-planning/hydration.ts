@@ -247,6 +247,11 @@ export function hydrateMealPlan(
         return ingredient
       })
 
+      const matchesDefinitionIngredients =
+        resolvedIngredients.length === definition.requiredIngredients.length &&
+        definition.requiredIngredients.every(
+          (ingredient, index) => normalizeIngredient(ingredient) === normalizeIngredient(resolvedIngredients[index]),
+        )
       const slot = effectiveMealSlot(context, day, slotId)
       const fitsSlot = mealDefinitionFitsSlot(definition, context, day, slotId)
       if (!fitsSlot) {
@@ -265,14 +270,7 @@ export function hydrateMealPlan(
             slot: slotId,
             detail: `${definition.name} is not suitable for this packed slot`,
           })
-        } else if (
-          fitsSlot &&
-          isKnown(selection) &&
-          resolvedIngredients.length === definition.requiredIngredients.length &&
-          definition.requiredIngredients.every(
-            (ingredient, index) => normalizeIngredient(ingredient) === normalizeIngredient(resolvedIngredients[index]),
-          )
-        ) {
+        } else if (fitsSlot && isKnown(selection) && matchesDefinitionIngredients) {
           catalogApprovedPackedCells.add(position)
         }
       }
@@ -288,7 +286,7 @@ export function hydrateMealPlan(
         priorNightPrep,
       }
       cells[slotId] = cell
-      if (definition.packedFood) packedFoodByCell.set(cell, definition.packedFood)
+      if (definition.packedFood && matchesDefinitionIngredients) packedFoodByCell.set(cell, definition.packedFood)
     }
   }
 
