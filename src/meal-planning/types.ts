@@ -332,6 +332,8 @@ export interface MealPlanHydrationResult {
   candidate?: MealPlanCandidate
   /** Packing facts from exact selections hydrated in this operation, keyed by transient cell identity. */
   packedFoodByCell: ReadonlyMap<MealCell, NonNullable<MealDefinition["packedFood"]>>
+  /** Transient day-and-slot keys (separated by a NUL) approved by the selected established definition. */
+  catalogApprovedPackedCells: ReadonlySet<string>
   provisionalMealDefinitions: MealDefinition[]
   failures: MealPlanFailure[]
 }

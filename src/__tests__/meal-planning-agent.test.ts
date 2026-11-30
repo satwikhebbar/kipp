@@ -17,6 +17,7 @@ import type {
   MealPlanCandidate,
   MealPlanContext,
   MealPlanSelectionCandidate,
+  NewMealSelection,
 } from "../meal-planning/types"
 import type { ToolProviderClient } from "../providers"
 import { strictToolDeclaration } from "../providers/llm"
@@ -183,16 +184,71 @@ function call(id: string, name: string, input: unknown) {
 }
 
 function evaluateResponse(candidate: unknown) {
+  return evaluateSelectionResponse(selectionCandidate(candidate as MealPlanCandidate))
+}
+
+function evaluateSelectionResponse(selection: MealPlanSelectionCandidate) {
   return {
-    toolCalls: [
-      call(
-        "evaluate",
-        "evaluate_meal_plan",
-        mealPlanSelectionCandidateToWire(selectionCandidate(candidate as MealPlanCandidate)),
-      ),
-    ],
+    toolCalls: [call("evaluate", "evaluate_meal_plan", mealPlanSelectionCandidateToWire(selection))],
     usage: { inputTokens: 0, outputTokens: 0 },
   }
+}
+
+const newPackedSnack: NewMealSelection = {
+  proposedMeal: {
+    name: "Cucumber sandwich",
+    principalIngredients: ["bread", "cucumber"],
+    ingredients: ["bread", "cucumber"],
+    vegetarian: true,
+    suitableSlots: ["snack2"],
+    packedFood: { suitable: true, dry: true },
+    cookMinutes: 0,
+    priorNightPrep: "none",
+  },
+}
+
+function toastPackingFixture() {
+  const toast = {
+    ...fixtureDefinition("Toast with Chocolate Syrup", "snack1", ["bread", "chocolate syrup"]),
+    optionalIngredients: ["cucumber"],
+  }
+  const crackers = fixtureDefinition("Plain crackers", "snack2", ["crackers"])
+  const ctx = context()
+  ctx.schedule = { days: ["Mon"], slots: ctx.schedule.slots.filter(({ id }) => id === "snack1" || id === "snack2") }
+  ctx.profile = {
+    ...ctx.profile,
+    allowNewFoods: true,
+    pantryBaseline: ["Bread", "chocolate syrup", "crackers", "cucumber", "maple syrup"],
+    mealDefinitions: [toast, crackers],
+  }
+  const candidate: MealPlanSelectionCandidate = {
+    grid: { Mon: { snack1: { mealDefinitionId: "M1" }, snack2: { mealDefinitionId: "M2" } } },
+    easyBuys: [],
+    policyOutcomes: {},
+  }
+  return { ctx, candidate, toast }
+}
+
+function packingDecisions(packedScore = 0.99) {
+  const evidence: unknown[] = []
+  const client: DecisionsClient = {
+    async decide({ questions }) {
+      return {
+        id: "gen",
+        model: "decisions",
+        provider: "OpenAI",
+        answers: Object.fromEntries(
+          Object.entries(questions).map(([id, question]) => {
+            const packed = id.startsWith("packed_meal_")
+            if (packed && question.type === "noul") evidence.push(question.instructions)
+            return [id, { type: "noul" as const, noul: packed ? packedScore : 0.99 }]
+          }),
+        ),
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    },
+  }
+  return { client, evidence }
 }
 
 function evaluatePatchResponse(patch: unknown) {
@@ -452,7 +508,7 @@ describe("bounded meal-planning agent session", () => {
     expect(result.terminal).toMatchObject({ kind: "propose_plan" })
     expect(decideCalls).toBe(1)
     expect(classifiedQuestions).toContain("easy_buy_0")
-    expect(classifiedQuestions.some((id) => id.startsWith("packed_meal_"))).toBe(true)
+    expect(classifiedQuestions.some((id) => id.startsWith("packed_meal_"))).toBe(false)
     expect(result.decisionUsage.costUsd).toBeCloseTo(0.002)
   })
 
@@ -473,9 +529,11 @@ describe("bounded meal-planning agent session", () => {
         }
       },
     }
-    const candidate = passingCandidate()
+    const { ctx, candidate } = toastPackingFixture()
+    ctx.profile.pantryBaseline = ctx.profile.pantryBaseline.filter((item) => item !== "Bread")
+    candidate.grid.Mon.snack2 = newPackedSnack
     const provider = providerWith(
-      evaluateResponse(candidate),
+      evaluateSelectionResponse(candidate),
       clarifyResponse({
         message: "Please choose a different packed snack for Monday.",
         reasonCodes: ["packed_slot_semantically_unsuitable"],
@@ -483,11 +541,12 @@ describe("bounded meal-planning agent session", () => {
       }),
     )
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
-      context: contextWithCandidateDefinitions(context(), candidate),
+      context: ctx,
       easyBuyClassifier: createEasyBuyClassifier(decisions),
     })
     expect(classifiedQuestions).toContain("packed_meal_0")
-    expect(classifiedQuestions).toContain("packed_meal_1")
+    expect(classifiedQuestions).toContain("easy_buy_0")
+    expect(classifiedQuestions).not.toContain("packed_meal_1")
     expect(result.terminal).toMatchObject({
       kind: "needs_clarification",
       reasonCodes: ["packed_slot_semantically_unsuitable"],
@@ -495,9 +554,150 @@ describe("bounded meal-planning agent session", () => {
     expect(result.decisionUsage.costUsd).toBeCloseTo(0.002)
   })
 
+  it("accepts the catalog toast in snack1 while classifying a fresh proposal in the same batch", async () => {
+    const { ctx, candidate } = toastPackingFixture()
+    candidate.grid.Mon.snack2 = newPackedSnack
+    const { client, evidence } = packingDecisions()
+    const provider = providerWith(
+      evaluateSelectionResponse(candidate),
+      proposeResponse({ candidate: mealPlanSelectionCandidateToWire(candidate) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: ctx,
+      easyBuyClassifier: createEasyBuyClassifier(client),
+    })
+
+    expect(result.terminal).toMatchObject({
+      kind: "propose_plan",
+      candidate: { grid: { Mon: { snack1: { dish: "Toast with Chocolate Syrup" } } } },
+    })
+    expect(evidence).toMatchObject([
+      {
+        day: "Mon",
+        slot: "snack2",
+        dish: "Cucumber sandwich",
+        ingredients: ["Bread", "cucumber"],
+        question: expect.stringContaining("This is a dry slot"),
+      },
+    ])
+  })
+
   it.each([
-    0.99, 0.01,
-  ])("provides half-day catalog context without bypassing packed-food checks (%s)", async (score) => {
+    ["unsupported snack2", "slot_unsuitable"],
+    ["not dry", "packed_slot_unsuitable"],
+    ["past the half-day cook cap", "slot_unsuitable"],
+    ["excluded ingredient", "hard_exclusion"],
+  ] as const)("rejects catalog toast with %s before classification", async (restriction, code) => {
+    const { ctx, candidate, toast } = toastPackingFixture()
+    switch (restriction) {
+      case "unsupported snack2":
+        candidate.grid.Mon.snack2 = { mealDefinitionId: "M1" }
+        break
+      case "not dry":
+        toast.packedFood = { suitable: true, dry: false }
+        break
+      case "past the half-day cook cap":
+        ctx.schedule.halfDays = ["Mon"]
+        ctx.schedule.slots[0].halfDayBehavior = { action: "quick", maxCookMinutes: 5 }
+        toast.typicalCookMinutes = 6
+        delete candidate.grid.Mon.snack2
+        break
+      case "excluded ingredient":
+        ctx.profile.dietaryExclusions = ["chocolate syrup"]
+        break
+    }
+    const decide = vi.fn<DecisionsClient["decide"]>()
+    const provider = providerWith(
+      evaluateSelectionResponse(candidate),
+      clarifyResponse({
+        message: "Please choose a different snack.",
+        reasonCodes: [code],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: ctx,
+      easyBuyClassifier: createEasyBuyClassifier({ decide }),
+    })
+
+    expect(decide).not.toHaveBeenCalled()
+    expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes: [code] })
+  })
+
+  it.each([
+    ["added ingredient", ["Bread", "chocolate syrup", "cucumber"], 0.01, "packed_slot_semantically_unsuitable"],
+    ["applied alias", ["Bread", "maple syrup"], 0.5, "packed_slot_unverified"],
+  ] as const)("classifies catalog toast with an %s", async (change, ingredients, score, code) => {
+    const { ctx, candidate } = toastPackingFixture()
+    if (change === "applied alias") {
+      ctx.profile.pantryBaseline = ctx.profile.pantryBaseline.filter((item) => item !== "chocolate syrup")
+      candidate.grid.Mon.snack1 = {
+        mealDefinitionId: "M1",
+        ingredientAliasesUsed: { "maple syrup": "chocolate syrup" },
+      }
+    } else {
+      candidate.grid.Mon.snack1 = { mealDefinitionId: "M1", ingredientChoices: ["cucumber"] }
+    }
+    const { client, evidence } = packingDecisions(score)
+    const provider = providerWith(
+      evaluateSelectionResponse(candidate),
+      clarifyResponse({
+        message: "Please choose a different snack.",
+        reasonCodes: [code],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: ctx,
+      easyBuyClassifier: createEasyBuyClassifier(client),
+    })
+
+    expect(evidence).toMatchObject([{ day: "Mon", slot: "snack1", dish: "Toast with Chocolate Syrup", ingredients }])
+    expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes: [code] })
+  })
+
+  it("trusts a submitted revision replacement and classifies a retained packed cell", async () => {
+    const { ctx } = toastPackingFixture()
+    const base: MealPlanCandidate = {
+      grid: {
+        Mon: {
+          snack1: cell("Plain crackers", ["crackers"], "snack1"),
+          snack2: cell("Toast with Chocolate Syrup", ["Bread", "chocolate syrup"], "snack2"),
+        },
+      },
+      easyBuys: [],
+      policyOutcomes: {},
+    }
+    ctx.request = { kind: "revision", text: "Change Monday snack1 to toast." }
+    ctx.recentPlan = base.grid
+    ctx.profile.foodPreferences.favourites = ["Toast with Chocolate Syrup"]
+    ctx.revisionRepairableCells = [{ day: "Mon", slotId: "snack1" }]
+    const patch = {
+      grid: {
+        Mon: {
+          snack1: { mealDefinitionId: "M1", ingredientAliasesUsed: { "maple syrup": "chocolate syrup" } },
+        },
+      },
+    }
+    const { client, evidence } = packingDecisions()
+    const provider = providerWith(
+      evaluatePatchResponse(patch),
+      proposeResponse({ candidate: mealPlanSelectionPatchToWire(patch) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(client),
+    })
+
+    expect(evidence).toMatchObject([{ day: "Mon", slot: "snack2", dish: "Toast with Chocolate Syrup" }])
+    expect(result.terminal).toMatchObject({
+      kind: "propose_plan",
+      candidate: { grid: { Mon: { snack1: { items: ["Bread", "chocolate syrup"] }, snack2: base.grid.Mon.snack2 } } },
+    })
+  })
+
+  it("trusts catalog approval for established half-day quick snacks", async () => {
     const candidate = passingCandidate()
     delete candidate.grid.Sat.snack2
     delete candidate.grid.Sat["school-lunch"]
@@ -508,49 +708,14 @@ describe("bounded meal-planning agent session", () => {
     if (!paniyaram) throw new Error("missing Paniyaram fixture")
     paniyaram.halfDaySnack = true
     paniyaram.suitableSlots = ["breakfast", "school-lunch"]
-    let evidence: unknown
-    const decisions: DecisionsClient = {
-      async decide({ questions }) {
-        const answers = Object.fromEntries(
-          Object.entries(questions).map(([id, question]) => {
-            const details = question.instructions
-            const isPaniyaram = typeof details === "object" && details !== null && details.dish === "Paniyaram"
-            if (isPaniyaram) evidence = details
-            return [id, { type: "noul" as const, noul: isPaniyaram ? score : 0.99 }]
-          }),
-        )
-        return {
-          id: "gen",
-          model: "decisions",
-          provider: "OpenAI",
-          answers,
-          usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
-        }
-      },
-    }
-    const provider = providerWith(
-      evaluateResponse(candidate),
-      ...(score > 0.8
-        ? [proposeResponse(proposeInput(candidate))]
-        : [
-            clarifyResponse({
-              message: "Please choose another snack.",
-              reasonCodes: ["packed_slot_semantically_unsuitable"],
-              interaction: { kind: "reply" },
-            }),
-          ]),
-    )
+    const decide = vi.fn<DecisionsClient["decide"]>()
+    const provider = providerWith(evaluateResponse(candidate), proposeResponse(proposeInput(candidate)))
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
       context: ctx,
-      easyBuyClassifier: createEasyBuyClassifier(decisions),
+      easyBuyClassifier: createEasyBuyClassifier({ decide }),
     })
-    expect(evidence).toMatchObject({
-      day: "Sat",
-      slot: "snack1",
-      halfDay: true,
-      matchingCatalogEntry: { halfDaySnack: true, packedFood: { suitable: true, dry: true } },
-    })
-    expect(result.terminal?.kind).toBe(score > 0.8 ? "propose_plan" : "needs_clarification")
+    expect(decide).not.toHaveBeenCalled()
+    expect(result.terminal?.kind).toBe("propose_plan")
   })
 
   it.each([
@@ -569,9 +734,10 @@ describe("bounded meal-planning agent session", () => {
         }
       },
     }
-    const candidate = passingCandidate()
+    const { ctx, candidate } = toastPackingFixture()
+    candidate.grid.Mon.snack2 = newPackedSnack
     const provider = providerWith(
-      evaluateResponse(candidate),
+      evaluateSelectionResponse(candidate),
       clarifyResponse({
         message: "I could not verify the packed meals. Please choose a different option.",
         reasonCodes: ["packed_slot_unverified"],
@@ -579,7 +745,7 @@ describe("bounded meal-planning agent session", () => {
       }),
     )
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
-      context: contextWithCandidateDefinitions(context(), candidate),
+      context: ctx,
       easyBuyClassifier: createEasyBuyClassifier(decisions),
     })
     expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes: ["packed_slot_unverified"] })
@@ -616,7 +782,7 @@ describe("bounded meal-planning agent session", () => {
   it.each([
     ["unsuitable", "packed_slot_semantically_unsuitable"],
     ["unverifiable", "packed_slot_unverified"],
-  ] as const)("rechecks changed packed-meal evidence at the proposal gate (%s)", async (outcome, expectedFailureCode) => {
+  ] as const)("rechecks a packing question added at proposal for the same hydrated grid (%s)", async (outcome, expectedFailureCode) => {
     let decisionCalls = 0
     const decisions: DecisionsClient = {
       async decide({ questions }) {
@@ -641,14 +807,16 @@ describe("bounded meal-planning agent session", () => {
         }
       },
     }
-    const evaluatedCandidate = passingCandidate()
+    const { ctx, candidate, toast } = toastPackingFixture()
+    ctx.profile.pantryBaseline = ctx.profile.pantryBaseline.filter((item) => item !== "Bread")
+    ctx.provisionalMealDefinitions = [{ ...toast, id: "saved-provisional-toast", status: "provisional" }]
     const proposedCandidate = {
-      ...evaluatedCandidate,
-      grid: gridWith("Mon", "snack1", cell("poha", ["rice"], "snack1")),
+      ...candidate,
+      grid: { Mon: { ...candidate.grid.Mon, snack1: { provisionalMealId: "P1" } } },
     }
     const provider = providerWith(
-      evaluateResponse(evaluatedCandidate),
-      proposeResponse(proposeInput(proposedCandidate)),
+      evaluateSelectionResponse(candidate),
+      proposeResponse({ candidate: mealPlanSelectionCandidateToWire(proposedCandidate) }),
       clarifyResponse({
         message: "Please choose a different packed meal that can be verified for this slot.",
         reasonCodes: [],
@@ -656,7 +824,7 @@ describe("bounded meal-planning agent session", () => {
       }),
     )
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
-      context: contextWithCandidateDefinitions(context(), proposedCandidate),
+      context: ctx,
       easyBuyClassifier: createEasyBuyClassifier(decisions),
     })
 
@@ -1151,7 +1319,7 @@ describe("bounded meal-planning agent session", () => {
       evaluateResponse(candidate),
       clarifyResponse({
         message: "Please review the plan.",
-        reasonCodes: ["easy_buy_not_ordinary", "packed_slot_unverified"],
+        reasonCodes: ["easy_buy_not_ordinary"],
         interaction: { kind: "reply" },
       }),
     )
@@ -1168,7 +1336,7 @@ describe("bounded meal-planning agent session", () => {
     expect(output).toContain('easy buy \\"carrot\\" could not be verified')
     expect(output).not.toContain('easy buy \\"plain peanuts\\" could not be verified')
     expect(output).not.toContain('easy buy \\"roasted peanut\\" could not be verified')
-    expect(output).toContain("packed_slot_unverified")
+    expect(output).not.toContain("packed_slot_unverified")
   })
 
   it.each([
@@ -1190,8 +1358,8 @@ describe("bounded meal-planning agent session", () => {
     const candidate = passingCandidate()
     candidate.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "The planned snacks are dry." }
     const clarification = clarifyResponse({
-      message: "I could not verify the dry-snack policy claim or packed meals. Please review the plan.",
-      reasonCodes: ["persistent_policy_verifier_error", "packed_slot_unverified"],
+      message: "I could not verify the dry-snack policy claim. Please review the plan.",
+      reasonCodes: ["persistent_policy_verifier_error"],
       interaction: { kind: "reply" },
     })
     const responses = [evaluateResponse(candidate), proposeResponse(proposeInput(candidate))]
@@ -1211,7 +1379,7 @@ describe("bounded meal-planning agent session", () => {
     expect(result.decisionUsage).toEqual({ inputTokens: 0, outputTokens: 0, costUsd: 0 })
     expect(result.terminal).toMatchObject({
       kind: "needs_clarification",
-      reasonCodes: ["persistent_policy_verifier_error", "packed_slot_unverified"],
+      reasonCodes: ["persistent_policy_verifier_error"],
     })
     const evaluationMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
@@ -1236,7 +1404,7 @@ describe("bounded meal-planning agent session", () => {
       expect(proposalMessage.output).toMatchObject({
         ok: false,
         category: "invalid-state",
-        rejectionCodes: expect.arrayContaining(["persistent_policy_verifier_error", "packed_slot_unverified"]),
+        rejectionCodes: ["persistent_policy_verifier_error"],
       })
   })
 

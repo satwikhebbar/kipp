@@ -479,18 +479,14 @@ export async function runMealPlanningAgentSession(
   }
 }
 
-/** Packs the hydrated actual meal and applicable slot requirements as classifier evidence. */
+/** Builds semantic packing checks for cells without catalog approval from hydration. */
 function packedMealChecks(selection: MealPlanSelectionEvaluation, context: MealPlanContext): PackedMealCheck[] {
   if (!selection.candidate) return []
   const checks: PackedMealCheck[] = []
   for (const [day, slots] of Object.entries(selection.candidate.grid)) {
     for (const [slotId, cell] of Object.entries(slots)) {
       const slot = effectiveMealSlot(context, day, slotId)
-      if (!slot?.packed) continue
-      const matches = (context.profile.mealDefinitions ?? []).filter(
-        (meal) => meal.status === "established" && meal.name === cell.dish,
-      )
-      const catalog = matches.length === 1 ? matches[0] : undefined
+      if (!slot?.packed || selection.catalogApprovedPackedCells.has(`${day}\u0000${slotId}`)) continue
       checks.push({
         day,
         slot: slotId,
@@ -498,15 +494,6 @@ function packedMealChecks(selection: MealPlanSelectionEvaluation, context: MealP
         ingredients: cell.items,
         drySlot: slot.dry,
         halfDay: isHalfDay(context, day),
-        ...(catalog
-          ? {
-              matchingCatalogEntry: {
-                halfDaySnack: catalog.halfDaySnack === true,
-                packedFood: catalog.packedFood,
-                suitableSlots: catalog.suitableSlots,
-              },
-            }
-          : {}),
       })
     }
   }
