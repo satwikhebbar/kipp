@@ -740,7 +740,6 @@ function enforceCompleteClarification(
     throw new ToolHandlerError("opaque feedback id was exposed in user-facing text", "invalid-state")
 }
 
-const COMPARISON_IDENTIFIER_LIMIT = 50
 const COMPARISON_CELL_LIMIT = 8
 const COMPARISON_POLICY_LIMIT = 4
 const COMPARISON_BYTE_LIMIT = 1200
@@ -771,8 +770,8 @@ export function compareEvaluations(
         previous.catalogApprovedPackedCells.has(key) !== current.catalogApprovedPackedCells.has(key)
       if (oldCell && newCell && cellsEqual(oldCell, newCell) && !packingChanged) continue
       const entry: (typeof cells)[number] = {
-        day: day.slice(0, COMPARISON_IDENTIFIER_LIMIT),
-        slot: slot.slice(0, COMPARISON_IDENTIFIER_LIMIT),
+        day,
+        slot,
         change: !oldCell ? "added" : !newCell ? "removed" : "changed",
       }
       if (oldCell?.dish !== newCell?.dish || !oldCell || !newCell) {
@@ -803,7 +802,7 @@ export function compareEvaluations(
           ? "rationale"
           : "changed"
     policies.push({
-      policyId: id.slice(0, COMPARISON_IDENTIFIER_LIMIT),
+      policyId: id,
       change,
       ...(oldOutcome && change !== "rationale" ? { before: oldOutcome.outcome } : {}),
       ...(newOutcome && change !== "rationale" ? { after: newOutcome.outcome } : {}),

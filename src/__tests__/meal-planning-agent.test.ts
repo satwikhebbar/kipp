@@ -346,6 +346,70 @@ function noPaneerRevision() {
 }
 
 describe("evaluation comparisons", () => {
+  it("retains long identifiers, prioritizes failure coordinates, and trims by byte size", () => {
+    const prefix = "x".repeat(50)
+    const firstId = `${prefix}a`
+    const secondId = `${prefix}b`
+    const failedSlot = `${"z".repeat(63)}f`
+    const original = passingCandidate()
+    original.grid = { Mon: {} }
+    for (let index = 0; index < 9; index++) {
+      original.grid.Mon[`slot-${index}`] = cell("a".repeat(60), ["rice"], "breakfast")
+    }
+    original.grid.Mon[failedSlot] = cell("a".repeat(60), ["rice"], "breakfast")
+    original.policyOutcomes = {
+      [firstId]: { outcome: "satisfied", rationale: "old" },
+      [secondId]: { outcome: "satisfied", rationale: "old" },
+    }
+    const changed = structuredClone(original)
+    for (const meal of Object.values(changed.grid.Mon)) meal.dish = "b".repeat(60)
+    changed.policyOutcomes[firstId].rationale = "new"
+    changed.policyOutcomes[secondId].rationale = "new"
+    const evaluation = {
+      pass: false,
+      failures: [{ code: "slot_unsuitable" as const, day: "Mon", slot: failedSlot, detail: "failed" }],
+      measurements: {
+        morningCookByDay: {},
+        morningCookMax: 0,
+        priorNightPrepByDay: {},
+        priorNightPrepMax: 0,
+        dishRepeatCount: 0,
+        dishRepeats: [],
+        inventoryUsed: [],
+        easyBuyCount: 0,
+      },
+    }
+    const selection = (candidate: MealPlanCandidate) => ({
+      candidate,
+      evaluation,
+      failures: [],
+      catalogApprovedPackedCells: new Set<string>(),
+      provisionalMealDefinitions: [],
+    })
+    const result = compareEvaluations(selection(original), selection(changed))
+    expect(result).toMatchObject({
+      changedCells: 10,
+      changedPolicies: 2,
+      cells: expect.arrayContaining([expect.objectContaining({ slot: failedSlot })]),
+      truncated: true,
+    })
+    if (!result || !("cells" in result)) throw new Error("missing comparison")
+    expect(result.cells[0].slot).toBe(failedSlot)
+    expect(result.cells.length).toBeLessThan(8)
+    expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(1200)
+    changed.grid = structuredClone(original.grid)
+    const small = compareEvaluations(selection(original), selection(changed))
+    expect(small).toMatchObject({ policies: [{ policyId: firstId }, { policyId: secondId }] })
+    changed.grid.Mon[firstId] = cell("one", ["rice"], "breakfast")
+    changed.grid.Mon[secondId] = cell("two", ["rice"], "breakfast")
+    expect(compareEvaluations(selection(original), selection(changed))).toMatchObject({
+      cells: expect.arrayContaining([
+        expect.objectContaining({ slot: firstId }),
+        expect.objectContaining({ slot: secondId }),
+      ]),
+    })
+  })
+
   it("compares revision patches against the same active plan", () => {
     const base = passingCandidate()
     const ctx = context({ request: { kind: "revision", text: "revise" }, recentPlan: base.grid })
@@ -450,6 +514,154 @@ describe("bounded meal-planning agent session", () => {
     expect(outputs[3]).toMatchObject({
       output: { output: { comparison: { changedCells: 1, cells: [{ before: "poha", after: "paratha" }] } } },
     })
+  })
+
+  it("repairs a focused failure after rejected and identical calls, detecting a new whole-day failure", async () => {
+    const base = passingCandidate()
+    const incomplete = selectionCandidate(base)
+    delete incomplete.grid.Mon.breakfast
+    const excessive = structuredClone(incomplete)
+    excessive.grid.Mon.breakfast = { mealDefinitionId: "fixture_slow_breakfast" }
+    const repaired = selectionCandidate(base)
+    const ctx = context()
+    ctx.profile.mealDefinitions = [
+      ...(ctx.profile.mealDefinitions ?? []),
+      fixtureDefinition("slow", "breakfast", ["rice"], 30),
+    ]
+    const provider = providerWith(
+      evaluateSelectionResponse(incomplete),
+      { toolCalls: [call("bad", "evaluate_meal_plan", {})], usage: { inputTokens: 0, outputTokens: 0 } },
+      evaluateSelectionResponse(incomplete),
+      evaluateSelectionResponse(excessive),
+      evaluateSelectionResponse(repaired),
+      proposeResponse({ candidate: mealPlanSelectionCandidateToWire(repaired) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], { context: ctx })
+    const outputs = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(outputs).toHaveLength(5)
+    expect(outputs[0]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "missing_slot", day: "Mon", slot: "breakfast" }),
+          ]),
+        },
+      },
+    })
+    expect(outputs[1]).toMatchObject({ output: { ok: false, category: "invalid-input" } })
+    expect(outputs[2]).toMatchObject({ output: { output: { comparison: { changedCells: 0, changedPolicies: 0 } } } })
+    expect(outputs[3]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "morning_capacity_exceeded", day: "Mon" }),
+          ]),
+          comparison: { changedCells: 1 },
+        },
+      },
+    })
+    expect(outputs[4]).toMatchObject({
+      output: {
+        output: {
+          pass: true,
+          comparison: { changedCells: 1, cells: [expect.objectContaining({ before: "slow", after: "paratha" })] },
+        },
+      },
+    })
+    expect(result.terminal).toMatchObject({ kind: "propose_plan", evaluation: { pass: true } })
+  })
+
+  it("compares revision tool calls with inherited policies and semantic failures", async () => {
+    const base = passingCandidate()
+    const policy = {
+      id: "snack-policy",
+      label: "Quick snacks",
+      scope: "persistent" as const,
+      value: "Snacks should be quick.",
+    }
+    base.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "original" }
+    const ctx = context({
+      request: { kind: "revision", text: "revise" },
+      recentPlan: base.grid,
+      customPolicies: [policy],
+      revisionRepairableCells: [
+        { day: "Mon", slotId: "breakfast" },
+        { day: "Tue", slotId: "breakfast" },
+      ],
+    })
+    const references = mealSessionReferences(ctx).byId
+    const poha = references.get("fixture_poha_breakfast")
+    const idli = references.get("fixture_idli_breakfast")
+    if (!poha || !idli) throw new Error("missing references")
+    const first = { grid: { Mon: { breakfast: { mealDefinitionId: poha } } } }
+    const second = {
+      grid: { Tue: { breakfast: { mealDefinitionId: idli } } },
+      policyOutcomes: { [policy.id]: { outcome: "satisfied" as const, rationale: "revised" } },
+    }
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        return {
+          id: "gen",
+          model: "decisions",
+          provider: "OpenAI",
+          answers: Object.fromEntries(
+            Object.keys(questions).map((id) => [
+              id,
+              { type: "noul" as const, noul: id.startsWith("persistent_policy_") ? 0.01 : 0.99 },
+            ]),
+          ),
+          usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const provider = providerWith(
+      evaluatePatchResponse(first),
+      evaluatePatchResponse(second),
+      clarifyResponse({
+        message: "Please clarify the snack policy.",
+        reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "revise" }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(decisions),
+    })
+    const outputs = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(outputs).toHaveLength(2)
+    expect(outputs[0]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "persistent_policy_outcome_unsubstantiated" }),
+          ]),
+        },
+      },
+    })
+    expect(outputs[1]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "persistent_policy_outcome_unsubstantiated" }),
+          ]),
+          comparison: {
+            changedCells: 2,
+            changedPolicies: 1,
+            cells: expect.arrayContaining([
+              expect.objectContaining({ day: "Mon", slot: "breakfast", before: "poha", after: "paratha" }),
+              expect.objectContaining({ day: "Tue", slot: "breakfast", before: "paratha", after: "idli" }),
+            ]),
+            policies: [{ policyId: policy.id, change: "rationale" }],
+          },
+        },
+      },
+    })
+    expect(result.terminal?.kind).toBe("needs_clarification")
   })
 
   it("resolves stable short references for evaluation and proposal across provider turns", async () => {
