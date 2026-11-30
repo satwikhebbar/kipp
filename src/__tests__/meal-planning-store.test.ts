@@ -1685,6 +1685,40 @@ describe.each([
     expect((await store.loadOrCreateProfile(CHAT)).profile.dietaryExclusions).toEqual(edited.dietaryExclusions)
   })
 
+  it("round-trips composed and current-week rules through configuration saves", async () => {
+    const store = await makeStore()
+    const original = await store.loadOrCreateProfile(CHAT)
+    const policies = [
+      ...original.customPolicies,
+      {
+        id: "week-rule",
+        label: "This week",
+        scope: "current_week" as const,
+        value: "Keep it simple",
+        rules: [
+          {
+            id: "default",
+            type: "free-form" as const,
+            instruction: "Keep it simple",
+            onFailure: "warn" as const,
+            onUncertainty: "block" as const,
+            onTradeOff: "warn" as const,
+          },
+        ],
+      },
+    ]
+    const saved = await store.saveMealProfileConfiguration({
+      chatId: CHAT,
+      expectedVersion: original.configurationVersion,
+      profile: original.profile,
+      customPolicies: policies,
+      schedule: original.schedule,
+      location: original.location,
+    })
+    expect(saved.ok).toBe(true)
+    expect((await store.loadOrCreateProfile(CHAT)).customPolicies).toEqual(policies)
+  })
+
   it("allows only one concurrent save using the same profile version", async () => {
     const store = await makeStore()
     const original = await store.loadOrCreateProfile(CHAT)

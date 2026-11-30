@@ -1,7 +1,7 @@
 import { z } from "zod"
+import { customPolicySchema } from "../policy-rules"
 import { mealScheduleSchema } from "../schedule"
 import {
-  type CustomPolicy,
   EXCEPTION_KINDS,
   type ExceptionAppliesTo,
   FAILURE_CODES,
@@ -44,15 +44,6 @@ export const mealProfileSchema: z.ZodType<MealProfile> = z
     morningCookingBudgetMinutes: z.number().int().min(0),
     priorNightPrepAllowed: z.boolean(),
     pantryBaseline: z.array(z.string().min(1)),
-  })
-  .strict()
-
-export const customPolicySchema: z.ZodType<CustomPolicy> = z
-  .object({
-    id: z.string().min(1),
-    label: z.string().min(1),
-    scope: z.enum(["persistent", "current_week"]),
-    value: z.string().min(1),
   })
   .strict()
 

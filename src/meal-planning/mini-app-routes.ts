@@ -7,6 +7,7 @@ import { HTTP_STATUS } from "../runtime/http"
 import { logRuntime } from "../runtime/logging"
 import { MINI_APP_SHELL } from "./mini-app/client"
 import { authenticateMiniApp, MiniAppAuthError, readMiniAppSession } from "./mini-app-auth"
+import { mergePolicyEdits } from "./policy-rules"
 import {
   mealProfileConfigurationRequestSchema,
   mergeEditableMealProfile,
@@ -440,6 +441,8 @@ miniAppRoutes.put("/mini-app/api/profile", async (c) => {
     const current = await store.loadOrCreateProfile(session.chatId)
     if (parsed.data.expectedVersion !== current.configurationVersion)
       return jsonResponse({ error: "version_conflict" }, HTTP_STATUS.CONFLICT)
+    const customPolicies = mergePolicyEdits(current.customPolicies, parsed.data.customPolicies)
+    if (!customPolicies) return jsonResponse({ error: "invalid_configuration" }, HTTP_STATUS.BAD_REQUEST)
     const profile = mergeEditableMealProfile(current.profile, parsed.data.profile)
     if (parsed.data.eligibleEstablishedMeals) {
       const requested = parsed.data.eligibleEstablishedMeals
@@ -467,7 +470,7 @@ miniAppRoutes.put("/mini-app/api/profile", async (c) => {
       chatId: session.chatId,
       expectedVersion: parsed.data.expectedVersion,
       profile,
-      customPolicies: parsed.data.customPolicies,
+      customPolicies,
       schedule: parsed.data.schedule,
       location: parsed.data.location,
     })

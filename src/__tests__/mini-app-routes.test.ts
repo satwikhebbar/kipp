@@ -414,6 +414,79 @@ describe("Mini App HTTP boundary", () => {
     }
   })
 
+  it("validates rule edits and preserves old-client replacement semantics at the versioned boundary", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(FAKE_NOW)
+    try {
+      const { testEnv, token } = await authenticatedPlanFixture("plan-policy-rules", "2026-09-21", "2026-09-26")
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
+      const url = "https://kipp.example/mini-app/api/profile"
+      const read = async () =>
+        (await (await miniAppRoutes.fetch(new Request(url, { headers }), testEnv)).json()) as {
+          configurationVersion: number
+          profile: MealProfile
+          customPolicies: Array<{ id: string; label: string; scope: string; value: string; rules?: unknown[] }>
+          schedule: MealSchedule
+          eligibleEstablishedMeals: Record<string, string[]>
+          location: unknown
+        }
+      const initial = await read()
+      const editable = {
+        dietaryExclusions: initial.profile.dietaryExclusions,
+        foodPreferences: initial.profile.foodPreferences,
+        allowNewFoods: initial.profile.allowNewFoods,
+        sensoryGuidelines: initial.profile.sensoryGuidelines,
+        morningCookingBudgetMinutes: initial.profile.morningCookingBudgetMinutes,
+        priorNightPrepAllowed: initial.profile.priorNightPrepAllowed,
+        pantryBaseline: initial.profile.pantryBaseline,
+      }
+      const body = {
+        expectedVersion: initial.configurationVersion,
+        profile: editable,
+        customPolicies: initial.customPolicies,
+        schedule: initial.schedule,
+        eligibleEstablishedMeals: initial.eligibleEstablishedMeals,
+        location: initial.location,
+      }
+      const put = (value: unknown) =>
+        miniAppRoutes.fetch(new Request(url, { method: "PUT", headers, body: JSON.stringify(value) }), testEnv)
+      const seed = initial.customPolicies.find((policy) => policy.id === "relevant-variety")
+      if (!seed) throw new Error("missing seed policy")
+      expect(seed.rules).toHaveLength(2)
+      const invalid = initial.customPolicies.map((policy) =>
+        policy.id === seed.id
+          ? {
+              ...policy,
+              rules: [
+                {
+                  id: "bad",
+                  type: "structured",
+                  evaluator: "unknown",
+                  parameters: {},
+                  onFailure: "block",
+                  onUncertainty: "block",
+                },
+              ],
+            }
+          : policy,
+      )
+      expect((await put({ ...body, customPolicies: invalid })).status).toBe(400)
+      expect((await read()).configurationVersion).toBe(initial.configurationVersion)
+      const oldClient = initial.customPolicies.map(({ rules: _rules, ...policy }) =>
+        policy.id === seed.id ? { ...policy, value: "Repeat only once" } : policy,
+      )
+      expect((await put({ ...body, customPolicies: oldClient })).status).toBe(200)
+      const saved = await read()
+      expect(saved.customPolicies.find((policy) => policy.id === seed.id)?.rules).toMatchObject([
+        { type: "free-form", instruction: "Repeat only once" },
+      ])
+      expect((await put(body)).status).toBe(409)
+      expect((await read()).configurationVersion).toBe(saved.configurationVersion)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("rejects strict, oversized, and client-owner profile writes", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(FAKE_NOW)
@@ -932,6 +1005,16 @@ describe("Mini App HTTP boundary", () => {
     ;(policy?.querySelector('[data-policy="label"]') as unknown as { value: string }).value = "Avoid red dye"
     ;(policy?.querySelector('[data-policy="value"]') as unknown as { value: string }).value = "Do not use red dye"
 
+    policy
+      ?.querySelector('button[data-action="add-free-rule"]')
+      ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+    const policyWithRule = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+    policyWithRule
+      ?.querySelector('button[data-action="add-limit-rule"]')
+      ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+    const composedPolicy = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+    ;(composedPolicy?.querySelector('[data-rule="maxAppearances"]') as unknown as { value: string }).value = "3"
+
     const dayChecks = [...(app?.querySelectorAll('input[name="days"]') ?? [])] as unknown as {
       value: string
       checked: boolean
@@ -969,6 +1052,10 @@ describe("Mini App HTTP boundary", () => {
         halfDays: ["Sun"],
       },
     })
+    expect((submissions[0].customPolicies as Array<{ rules?: unknown[] }>)[1].rules).toMatchObject([
+      { type: "free-form", instruction: "Do not use red dye" },
+      { type: "structured", parameters: { maxAppearances: 3 } },
+    ])
     expect(app?.textContent).toContain("changed in another session")
     delayNextProfileGet = true
     app?.querySelector('button[data-action="reapply"]')?.dispatchEvent(new window.Event("click", { bubbles: true }))
@@ -995,6 +1082,9 @@ describe("Mini App HTTP boundary", () => {
         { id: "avoid-red-dye", label: "Avoid red dye", scope: "persistent", value: "Do not use red dye" },
       ],
     })
+    expect((reapplied.customPolicies as Array<{ rules?: unknown[] }>)[1].rules).toEqual(
+      (submissions[0].customPolicies as Array<{ rules?: unknown[] }>)[1].rules,
+    )
     const submittedSchedule = reapplied.schedule as MealSchedule
     expect(submittedSchedule.slots.map((slot) => slot.id)).toEqual([
       "breakfast",

@@ -160,7 +160,26 @@ export interface CustomPolicy {
   label: string
   scope: "persistent" | "current_week"
   value: string
+  rules?: PolicyRule[]
 }
+
+export type PolicyRule =
+  | {
+      id: string
+      type: "structured"
+      evaluator: "weekly-dish-limit-v1"
+      parameters: { maxAppearances: number }
+      onFailure: "block" | "warn"
+      onUncertainty: "block" | "warn"
+    }
+  | {
+      id: string
+      type: "free-form"
+      instruction: string
+      onFailure: "block" | "warn"
+      onUncertainty: "block" | "warn"
+      onTradeOff: "block" | "warn"
+    }
 
 export interface InventoryItem {
   name: string
