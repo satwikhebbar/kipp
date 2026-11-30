@@ -219,13 +219,69 @@ describe("easy-buy classifier", () => {
     expect(uncertain.unsupportedPolicyOutcomes).toEqual([])
     expect(uncertain.unverifiedPolicyOutcomes).toMatchObject([{ policyId: "snack-policy", label: "Dry snacks" }])
 
-    const supportedTradeOff = await createEasyBuyClassifier(decisionsReturning([0.99])).classify(
-      [],
-      [],
-      [{ ...check, outcome: "trade-off", rationale: "One snack needed prior-night preparation." }],
-    )
+    const fruitTradeOff = {
+      ...check,
+      policyId: "fruit-target",
+      label: "Fruit target",
+      value: "Pack fruit in exactly three snacks each week.",
+      outcome: "trade-off" as const,
+      rationale: "Two fruit snacks are planned because apples are unavailable this week.",
+      weeklyInventory: {
+        items: [{ name: "apples", status: "unavailable" as const, quantityNote: "none available" }],
+        notes: [],
+      },
+      planCells: [
+        {
+          day: "Mon",
+          slot: "snack1",
+          dish: "banana",
+          ingredients: ["banana"],
+          cookMinutes: 0,
+          priorNightPrep: false,
+        },
+        {
+          day: "Tue",
+          slot: "snack1",
+          dish: "orange",
+          ingredients: ["orange"],
+          cookMinutes: 0,
+          priorNightPrep: false,
+        },
+      ],
+    }
+    let acceptTradeOff = true
+    let capturedCriteria: unknown
+    const tradeOffDecisions: DecisionsClient = {
+      async decide({ questions }) {
+        const question = questions.persistent_policy_0
+        capturedCriteria = question?.type === "noul" ? question.criteria : undefined
+        return {
+          id: "gen-trade-off",
+          model: "openai/gpt-6-luna-decisions",
+          provider: "OpenAI",
+          answers: {
+            persistent_policy_0: { type: "noul", noul: acceptTradeOff ? 0.99 : 0.01 },
+          },
+          usage: { inputTokens: 5, outputTokens: 2, costUsd: 0 },
+        }
+      },
+    }
+    const classifier = createEasyBuyClassifier(tradeOffDecisions)
+    const supportedTradeOff = await classifier.classify([], [], [fruitTradeOff])
     expect(supportedTradeOff.unsupportedPolicyOutcomes).toEqual([])
     expect(supportedTradeOff.unverifiedPolicyOutcomes).toEqual([])
+    expect(capturedCriteria).toMatchObject({
+      true: expect.stringContaining("A trade-off need not fully satisfy the policy"),
+      false: expect.stringContaining("No actual shortfall or compromise against this policy is shown"),
+    })
+    acceptTradeOff = false
+    const unsupportedTradeOff = await classifier.classify([], [], [fruitTradeOff])
+    expect(unsupportedTradeOff.unsupportedPolicyOutcomes).toMatchObject([{ policyId: "fruit-target" }])
+    expect(capturedCriteria).toMatchObject({
+      false: expect.stringContaining(
+        "Do not reject a truthful trade-off merely because the plan does not fully satisfy the policy",
+      ),
+    })
   })
 
   it("batches feedback satisfaction with item, packed-meal, and policy checks", async () => {

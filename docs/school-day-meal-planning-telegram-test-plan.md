@@ -28,7 +28,7 @@ Configure the following before the first run:
 - five weekday slots: breakfast, snack 1, snack 2, packed school lunch, and
   home lunch; a half day needs exactly breakfast, one snack, and home lunch;
 - morning cooking capacity and prior-night-prep preference;
-- health goals, fruit/nut frequency, and Friday cheat-day preference;
+- configured nutrition goals, fruit/nut frequency, and Friday special-treat preference;
 - country and city;
 - trusted recipe channels, if recipe discovery is enabled; and
 - a previous week's plan before running the cross-week-variety scenario.
@@ -69,7 +69,7 @@ Apply this checklist to every proposed or revised plan.
 - Dietary exclusions are honoured as hard constraints; school rules guide the
   plan without being represented as absolute safety guarantees.
 - Health goals are considered, including fruit/nut frequency and the chosen
-  cheat day.
+  Friday special treat.
 - Repetition is reasonable: avoid repeated named dishes and normally cap a
   principal ingredient at two uses in a week.
 - Only school lunch and home lunch receive recipe-link results. A missing video
@@ -83,7 +83,7 @@ Run these in fresh test weeks unless the scenario explicitly says otherwise.
 
 | ID | Scenario and input | Expected result |
 | --- | --- | --- |
-| T01 | `Plan next week. I have beans, carrots, bottle gourd, peas, bananas and apples. Friday should be cheat day.` | A complete Monday–Saturday plan uses the inventory where sensible and visibly fulfils the Friday intent. |
+| T01 | `Plan next week. I have beans, carrots, bottle gourd, peas, bananas and apples. Friday should include a treat.` | A complete Monday–Saturday plan uses the inventory where sensible and visibly fulfils the Friday intent. |
 | T02 | `Wednesday is a half day and Saturday is a holiday. Use a cooked snack on Wednesday.` | Kipp summarizes or confirms the exception, then keeps only breakfast, cooked snack 1, and home lunch on Wednesday; it removes every slot on Saturday. |
 | T03 | After giving inventory: `Also add paneer and spinach to what we have.` | Weekly inventory is updated without an unnecessary question; later planning can use both items. |
 | T04 | `Tuesday will be difficult.` | Kipp asks one useful clarification instead of guessing whether the issue is time, travel, school closure, or something else. |

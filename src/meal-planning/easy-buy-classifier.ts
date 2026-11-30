@@ -192,10 +192,22 @@ export function createEasyBuyClassifier(
         }
       })
       persistentPolicies.forEach((policy, index) => {
+        const criteria =
+          policy.outcome === "satisfied"
+            ? {
+                true: "The plan meets the requirements stated in the current policy text, and any rationale claim about this policy is supported by the plan evidence. Ignore unrelated or stale rationale claims.",
+                false:
+                  "The plan fails a requirement stated in the current policy text, or a relevant policy-specific rationale claim is unsupported. Do not reject for unrelated or stale rationale claims.",
+              }
+            : {
+                true: "The plan shows an actual shortfall or compromise against this policy, and the rationale accurately describes that policy-specific trade-off using the plan, inventory, or other supplied evidence. A trade-off need not fully satisfy the policy. Ignore unrelated or stale rationale claims.",
+                false:
+                  "No actual shortfall or compromise against this policy is shown, or the rationale's policy-specific explanation is unsupported by supplied evidence. Do not reject a truthful trade-off merely because the plan does not fully satisfy the policy, and ignore unrelated or stale rationale claims.",
+              }
         questions[`persistent_policy_${index}`] = {
           type: "noul",
           instructions: {
-            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Judge the claim against the policy text, rationale, and both current and prior-week plan evidence. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
+            question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? Assess it only against requirements stated in the supplied current policy text; do not add general health expectations or requirements from outside that text. For satisfied, check that the plan meets the policy. For trade-off, check that the rationale accurately describes a real compromise involving this policy or a hard constraint. Use rationale and current and prior-week plan evidence only as evidence about this policy. Ignore rationale claims unrelated to the current policy; they cannot establish or defeat its outcome. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
             policyId: policy.policyId,
             policy: policy.value,
             recordedOutcome: policy.outcome,
@@ -205,10 +217,7 @@ export function createEasyBuyClassifier(
             priorWeekPlanCells: policy.priorWeekPlanCells,
             planCells: policy.planCells,
           },
-          criteria: {
-            true: "The hydrated plan evidence supports the recorded outcome and rationale for this persistent policy.",
-            false: "The hydrated plan contradicts or does not support the recorded outcome or rationale.",
-          },
+          criteria,
         }
       })
       feedbackChecks.forEach((check, index) => {
