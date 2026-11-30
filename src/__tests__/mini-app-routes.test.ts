@@ -487,6 +487,103 @@ describe("Mini App HTTP boundary", () => {
     }
   })
 
+  it("preserves whitespace in stored references through profile saves and accepts a new typed policy", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(FAKE_NOW)
+    try {
+      const { d1, testEnv, token } = await authenticatedPlanFixture(
+        "plan-policy-whitespace",
+        "2026-09-21",
+        "2026-09-26",
+      )
+      const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
+      const url = "https://kipp.example/mini-app/api/profile"
+      const read = async () =>
+        (await (await miniAppRoutes.fetch(new Request(url, { headers }), testEnv)).json()) as {
+          configurationVersion: number
+          profile: MealProfile
+          customPolicies: Array<{ id: string; label: string; scope: string; value: string; rules?: unknown[] }>
+          schedule: MealSchedule
+          eligibleEstablishedMeals: Record<string, string[]>
+          location: unknown
+        }
+      const initial = await read()
+      const limit = {
+        id: "limit",
+        type: "structured",
+        evaluator: "weekly-dish-limit-v1",
+        parameters: { maxAppearances: 2 },
+        onFailure: "block",
+        onUncertainty: "warn",
+      }
+      const stored = {
+        id: "existing",
+        label: "Existing",
+        scope: "persistent",
+        value: "  Existing reference  ",
+        rules: [limit],
+      }
+      await d1
+        .prepare("UPDATE meal_profile SET custom_policies_json = ? WHERE chat_id = ?")
+        .bind(JSON.stringify([stored]), "chat-42")
+        .run()
+      const profile = initial.profile
+      const editable = {
+        dietaryExclusions: profile.dietaryExclusions,
+        foodPreferences: profile.foodPreferences,
+        allowNewFoods: profile.allowNewFoods,
+        sensoryGuidelines: profile.sensoryGuidelines,
+        morningCookingBudgetMinutes: profile.morningCookingBudgetMinutes,
+        priorNightPrepAllowed: profile.priorNightPrepAllowed,
+        pantryBaseline: profile.pantryBaseline,
+      }
+      const put = (version: number, policies: unknown[]) =>
+        miniAppRoutes.fetch(
+          new Request(url, {
+            method: "PUT",
+            headers,
+            body: JSON.stringify({
+              expectedVersion: version,
+              profile: editable,
+              customPolicies: policies,
+              schedule: initial.schedule,
+              eligibleEstablishedMeals: initial.eligibleEstablishedMeals,
+              location: initial.location,
+            }),
+          }),
+          testEnv,
+        )
+      const original = await read()
+      expect((await put(original.configurationVersion, [{ ...stored, label: "Renamed" }])).status).toBe(200)
+      const saved = await read()
+      expect(saved.customPolicies).toEqual([{ ...stored, label: "Renamed" }])
+      const changed = { ...stored, label: "Renamed", rules: [{ ...limit, parameters: { maxAppearances: 3 } }] }
+      const created = {
+        id: "new-policy",
+        label: "New",
+        scope: "persistent",
+        value: "  New reference  ",
+        rules: [
+          {
+            id: "rule-1",
+            type: "free-form",
+            instruction: "Keep meals simple",
+            onFailure: "block",
+            onUncertainty: "block",
+            onTradeOff: "warn",
+          },
+        ],
+      }
+      expect((await put(saved.configurationVersion, [changed, created])).status).toBe(200)
+      const final = await read()
+      expect(final.customPolicies).toEqual([changed, { ...created, value: "New reference" }])
+      expect((await put(final.configurationVersion, [{ ...changed, value: "  " }])).status).toBe(400)
+      expect((await read()).customPolicies).toEqual(final.customPolicies)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("preserves malformed stored rule lists until an explicit valid correction", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(FAKE_NOW)
@@ -882,8 +979,26 @@ describe("Mini App HTTP boundary", () => {
         ?.dispatchEvent(new window.Event("click", { bubbles: true }))
       expect(app?.querySelectorAll('[data-rule="instruction"]')).toHaveLength(1)
       expect(app?.querySelectorAll('[data-rule="raw"]')).toHaveLength(0)
-      ;[...(app?.querySelectorAll(".settings-policy") ?? [])]
-        .at(-1)
+      const draftRow = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+      const reference = draftRow?.querySelector('[data-policy="value"]') as unknown as {
+        value: string
+        readOnly: boolean
+      }
+      const instruction = draftRow?.querySelector('[data-rule="instruction"]') as unknown as { value: string }
+      expect(reference.readOnly).not.toBe(true)
+      reference.value = "Keep meals simple"
+      instruction.value = "Prefer familiar meals"
+      submit()
+      await settle()
+      expect(state.customPolicies.at(-1)).toMatchObject({
+        value: "Keep meals simple",
+        rules: [{ instruction: "Prefer familiar meals" }],
+      })
+      const savedNew = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+      expect(
+        (savedNew?.querySelector('[data-policy="value"]') as unknown as { readOnly: boolean } | null)?.readOnly,
+      ).toBe(true)
+      savedNew
         ?.querySelector('button[data-action="remove-policy"]')
         ?.dispatchEvent(new window.Event("click", { bubbles: true }))
       const legacyRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][1]

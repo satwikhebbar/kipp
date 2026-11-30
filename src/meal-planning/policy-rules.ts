@@ -57,7 +57,7 @@ export const customPolicySchema = z
     id: safeId.refine((id) => !reservedIds.has(id), "policy ID is reserved"),
     label: text(MAX_POLICY_LABEL),
     scope: z.enum(["persistent", "current_week"]),
-    value: text(MAX_RULE_TEXT),
+    value: z.string().refine((value) => value.trim().length > 0 && value.trim().length <= MAX_RULE_TEXT),
     rules: z
       .array(policyRuleSchema)
       .min(1)
@@ -116,7 +116,7 @@ export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolic
   for (const policy of requested) {
     const previous = existing.get(policy.id)
     if (!previous) {
-      result.push(policy)
+      result.push({ ...policy, value: policy.value.trim() })
     } else if (policy.value !== previous.value) {
       if (policy.rules !== undefined) {
         const requestedRules = z.array(policyRuleSchema).safeParse(policy.rules)
@@ -128,7 +128,8 @@ export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolic
         )
           return null
       }
-      result.push({ ...policy, rules: [freeFormRule(policy.value)] })
+      const value = policy.value.trim()
+      result.push({ ...policy, value, rules: [freeFormRule(value)] })
     } else {
       result.push({
         ...policy,
