@@ -25,6 +25,189 @@ import { createClockedD1TestDb, createD1TestDb, d1Count, d1Scalar } from "./d1-t
 const CHAT = "chat-1"
 const WEEKS = { weekStart: "2999-09-07T00:00:00.000Z", weekEnd: "2999-09-12T23:59:59.000Z" }
 
+describe.each(["D1", "memory"])("meal retry authority (%s)", (backend) => {
+  /** Uses a common test clock for the two persistence implementations. */
+  async function offeredRetry(expiresAt = "2026-09-10T03:30:00.000Z", arm = true) {
+    const store =
+      backend === "D1" ? createMealPlanningStore(createClockedD1TestDb().d1) : createInMemoryMealPlanningStore()
+    const profile = await store.loadOrCreateProfile(CHAT)
+    const lease = { chatId: CHAT, generationId: "source", expiresAt: "2026-09-09T05:00:00.000Z" }
+    const invokedAtMs = Date.now()
+    const week = {
+      weekStart: "2026-09-06T18:30:00.000Z",
+      weekEnd: "2026-09-12T18:29:59.000Z",
+      timezone: "Asia/Kolkata",
+    }
+    const request = {
+      chatId: CHAT,
+      userId: "owner",
+      telegramMessageId: 1,
+      requestText: "weekly request",
+      invokedAtMs,
+      week,
+    }
+    const button = { chatId: CHAT, userId: "owner", token: "token", workflowId: "child" }
+    await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(true)
+    const offer = { ...button, request, generationId: "source", expiresAt, weekCutoff: week.weekEnd }
+    if (arm) {
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+      expect(await store.activePlanGeneration(CHAT)).toBeNull()
+    }
+    return { store, profile, lease, invokedAtMs, button, request, offer }
+  }
+
+  it("enforces ownership, stable claims, one admission, and generation supersession", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, invokedAtMs, button, request } = await offeredRetry()
+      await expect(store.claimMealRetry({ ...button, userId: "foreign" })).resolves.toEqual({ outcome: "stale" })
+      await expect(store.claimMealRetry({ ...button, chatId: "foreign" })).resolves.toEqual({ outcome: "stale" })
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      expect(claim.request).toEqual(request)
+      await expect(store.claimMealRetry(button)).resolves.toEqual(claim)
+      const retry = {
+        ...lease,
+        generationId: "child",
+        identity: claim.identity,
+        profileVersion: profile.configurationVersion,
+        weekCutoff: request.week.weekEnd,
+      }
+      await expect(store.admitMealRetry({ ...retry, profileVersion: profile.configurationVersion + 1 })).resolves.toBe(
+        "profile-changed",
+      )
+      await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
+      await expect(store.admitMealRetry(retry)).resolves.toBe("admitted")
+      await expect(store.markMealRetryPlanningStarted(claim.identity)).resolves.toBe(true)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe("used")
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "used" })
+      await expect(store.admitMealCommand({ ...lease, invokedAtMs, updateOrder: 1 })).resolves.toBe(false)
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("child")
+
+      const next = { ...button, token: "second-token", workflowId: "second-child" }
+      await store.armMealRetry({
+        ...next,
+        request,
+        generationId: "child",
+        expiresAt: lease.expiresAt,
+        weekCutoff: request.week.weekEnd,
+      })
+      const queued = await store.claimMealRetry(next)
+      if (queued.outcome !== "pending") throw new Error("expected a new pending Retry")
+      await store.admitMealCommand({ ...lease, generationId: "newer-command", invokedAtMs, updateOrder: 2 })
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome: "stale" })
+      await expect(
+        store.admitMealRetry({ ...retry, generationId: next.workflowId, identity: queued.identity }),
+      ).resolves.toBe("stale")
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe("newer-command")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["expired", "week-closed"] as const)("rejects a pending retry at the %s boundary", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const deadline = "2026-09-09T04:00:00.000Z"
+      const { store, profile, lease, button, request } = await offeredRetry(deadline)
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      vi.setSystemTime(Date.parse(deadline))
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: outcome === "week-closed" ? deadline : request.week.weekEnd,
+        }),
+      ).resolves.toBe(outcome)
+      expect(await store.activePlanGeneration(CHAT)).toBeNull()
+      await expect(store.rejectMealRetry(claim.identity, outcome)).resolves.toBe(outcome)
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("cannot commit after the original cutoff even if the current schedule extends the week", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, button, request } = await offeredRetry()
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      const cutoff = "2026-09-09T04:00:00.000Z"
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: cutoff,
+        }),
+      ).resolves.toBe("admitted")
+      vi.setSystemTime(Date.parse(cutoff))
+      await expect(
+        store.createActivePlan(
+          createInput({ generationId: button.workflowId, weekEnd: request.week.weekEnd, retryWeekCutoff: cutoff }),
+        ),
+      ).rejects.toBeInstanceOf(PlanWeekClosedError)
+      expect(await store.activePlan(CHAT)).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("offers after the generation lease expires but stays silent after supersession", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, lease, offer } = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await store.finishPlanGeneration(CHAT, lease.generationId)
+      await expect(store.armMealRetry(offer)).resolves.toBe("offered")
+
+      const newer = await offeredRetry("2026-09-10T03:30:00.000Z", false)
+      await newer.store.startPlanGeneration({ ...newer.lease, generationId: "successor" })
+      await expect(newer.store.armMealRetry(newer.offer)).resolves.toBe("stale")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([false, true])("settles lost admission without releasing another lease (replaced=%s)", async (replaced) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(Date.parse("2026-09-09T03:30:00.000Z"))
+    try {
+      const { store, profile, lease, button, request } = await offeredRetry()
+      const claim = await store.claimMealRetry(button)
+      if (claim.outcome !== "pending") throw new Error("expected a pending Retry")
+      await expect(
+        store.admitMealRetry({
+          ...lease,
+          generationId: button.workflowId,
+          identity: claim.identity,
+          profileVersion: profile.configurationVersion,
+          weekCutoff: request.week.weekEnd,
+        }),
+      ).resolves.toBe("admitted")
+
+      if (replaced) await store.startPlanGeneration({ ...lease, generationId: "different-run" })
+      else await store.finishPlanGeneration(CHAT, button.workflowId)
+      const outcome = "start-failed"
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.rejectMealRetry(claim.identity, "start-failed")).resolves.toBe(outcome)
+      await expect(store.claimMealRetry(button)).resolves.toEqual({ outcome })
+      expect((await store.activePlanGeneration(CHAT))?.generationId).toBe(replaced ? "different-run" : undefined)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
 function candidate(grid = {}): MealPlanCandidate {
   return { grid, easyBuys: [], policyOutcomes: { "snack-policy": { outcome: "satisfied", rationale: "dry snacks" } } }
 }
@@ -96,6 +279,151 @@ async function createPlan(store: MealPlanningStore, input: CreateActivePlanInput
 }
 
 describe("createInMemoryMealPlanningStore", () => {
+  it.each(["in-memory", "D1"] as const)("upgrades only the untouched legacy Friday policy (%s)", async (backend) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const initial = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = 3 WHERE chat_id = ?").run(
+        JSON.stringify(
+          initial.customPolicies.map((policy) =>
+            policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+          ),
+        ),
+        CHAT,
+      )
+    } else {
+      initial.customPolicies = initial.customPolicies.map((policy) =>
+        policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+      )
+      initial.configurationVersion = 3
+    }
+    const legacy = await store.loadOrCreateProfile(CHAT)
+    expect(legacy.configurationVersion).toBe(4)
+    expect(legacy.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toContain(
+      "The household may plan one special treat on Friday",
+    )
+    expect((await store.loadOrCreateProfile(CHAT)).configurationVersion).toBe(4)
+
+    const customized = backend === "D1" ? await store.loadOrCreateProfile(CHAT) : initial
+    customized.customPolicies = customized.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: "Keep my Friday rule" } : policy,
+    )
+    customized.configurationVersion = 5
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = 5 WHERE chat_id = ?").run(
+        JSON.stringify(customized.customPolicies),
+        CHAT,
+      )
+    }
+    const kept = await store.loadOrCreateProfile(CHAT)
+    expect(kept.configurationVersion).toBe(5)
+    expect(kept.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toBe("Keep my Friday rule")
+  })
+
+  it.each(
+    (["in-memory", "D1"] as const).flatMap((backend) =>
+      (["id", "label", "scope", "rules", "removed"] as const).map((customization) => [backend, customization] as const),
+    ),
+  )("preserves a customized or removed legacy Friday policy (%s, %s)", async (backend, customization) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const initial = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    const customized = initial.customPolicies.flatMap((policy) => {
+      if (policy.id !== "cheat-day") return [policy]
+      if (customization === "removed") return []
+      const legacy = { ...policy, value: legacyValue }
+      if (customization === "id") return [{ ...legacy, id: "family-friday-policy" }]
+      if (customization === "label") return [{ ...legacy, label: "Our Friday plan" }]
+      if (customization === "rules")
+        return [
+          {
+            ...legacy,
+            rules: [
+              {
+                id: "limit",
+                type: "structured" as const,
+                evaluator: "weekly-dish-limit-v1" as const,
+                parameters: { maxAppearances: 2 },
+                onFailure: "block" as const,
+                onUncertainty: "warn" as const,
+              },
+            ],
+          },
+        ]
+      return [{ ...legacy, scope: "current_week" as const }]
+    })
+    const nextVersion = initial.configurationVersion + 1
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ?, version = ? WHERE chat_id = ?").run(
+        JSON.stringify(customized),
+        nextVersion,
+        CHAT,
+      )
+    } else {
+      initial.customPolicies = customized
+      initial.configurationVersion = nextVersion
+    }
+    const reloaded = await store.loadOrCreateProfile(CHAT)
+    expect(reloaded.configurationVersion).toBe(nextVersion)
+    expect(reloaded.customPolicies).toEqual(customized)
+  })
+
+  it.each([
+    "in-memory",
+    "D1",
+  ] as const)("keeps stored candidate and frozen snapshots unchanged during Friday policy migration (%s)", async (backend) => {
+    const { db, d1 } = createD1TestDb()
+    const store = backend === "D1" ? createMealPlanningStore(d1) : createInMemoryMealPlanningStore()
+    const profile = await store.loadOrCreateProfile(CHAT)
+    const legacyValue =
+      "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+    const legacyPolicies = profile.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: legacyValue } : policy,
+    )
+    if (backend === "D1") {
+      db.prepare("UPDATE meal_profile SET custom_policies_json = ? WHERE chat_id = ?").run(
+        JSON.stringify(legacyPolicies),
+        CHAT,
+      )
+    } else {
+      profile.customPolicies = legacyPolicies
+    }
+    const historicalCandidate = candidate({
+      Mon: { breakfast: { dish: "poha", vegetarian: true, items: ["poha"], cookMinutes: 10, priorNightPrep: false } },
+    })
+    historicalCandidate.policyOutcomes["cheat-day"] = {
+      outcome: "satisfied",
+      rationale: "The rest of the week stayed healthy and nutritious.",
+    }
+    await createPlan(
+      store,
+      createInput({
+        candidate: historicalCandidate,
+        schedule: profile.schedule,
+        establishedMealDefinitions: profile.profile.mealDefinitions ?? [],
+      }),
+    )
+    const beforeMigration = await store.activePlan(CHAT)
+    if (!beforeMigration) throw new Error("missing active legacy plan")
+    const frozenSchedule = structuredClone(beforeMigration.plan.schedule)
+    const frozenDefinitions = structuredClone(beforeMigration.plan.establishedMealDefinitions)
+    const savedCandidate = structuredClone(beforeMigration.version.candidate)
+
+    const upgraded = await store.loadOrCreateProfile(CHAT)
+    expect(upgraded.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toContain(
+      "The household may plan one special treat on Friday",
+    )
+    const afterMigration = await store.activePlan(CHAT)
+    expect(afterMigration?.plan.schedule).toEqual(frozenSchedule)
+    expect(afterMigration?.plan.establishedMealDefinitions).toEqual(frozenDefinitions)
+    expect(afterMigration?.version.candidate).toEqual(savedCandidate)
+  })
+
   it("upgrades legacy built-in cooked snacks to the explicit half-day capability", () => {
     const legacy = {
       ...SEED_PROFILE,
@@ -954,7 +1282,11 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
         return {
           bind(...values: Array<string | number | null>) {
             const statement = prepared.bind(...values)
-            if (!sql.includes("version = version + 1") || !sql.includes("SET profile_json = ?, schedule_json = ?"))
+            if (
+              !sql.includes("version = version + 1") ||
+              !sql.includes("SET profile_json = ?, custom_policies_json = ?, schedule_json = ?") ||
+              sql.includes("AND NOT EXISTS")
+            )
               return statement
             return {
               ...statement,
@@ -983,11 +1315,18 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
       halfDays: [...(seeded.schedule.halfDays ?? [])],
       slots: seeded.schedule.slots.map(({ halfDayBehavior: _behavior, ...slot }) => slot),
     }
-    db.prepare("UPDATE meal_profile SET profile_json = ?, schedule_json = ?, version = 1 WHERE chat_id = ?").run(
-      JSON.stringify(legacyProfile),
-      JSON.stringify(legacySchedule),
-      CHAT,
+    const legacyPolicies = seeded.customPolicies.map((policy) =>
+      policy.id === "cheat-day"
+        ? {
+            ...policy,
+            value:
+              "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+          }
+        : policy,
     )
+    db.prepare(
+      "UPDATE meal_profile SET profile_json = ?, custom_policies_json = ?, schedule_json = ?, version = 1 WHERE chat_id = ?",
+    ).run(JSON.stringify(legacyProfile), JSON.stringify(legacyPolicies), JSON.stringify(legacySchedule), CHAT)
     const store = createMealPlanningStore(delayedD1)
 
     const delayedHydration = store.loadOrCreateProfile(CHAT)
@@ -997,11 +1336,14 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
       ...concurrentBase.profile,
       dietaryExclusions: [...concurrentBase.profile.dietaryExclusions, "sesame"],
     }
+    const winningPolicies = concurrentBase.customPolicies.map((policy) =>
+      policy.id === "cheat-day" ? { ...policy, value: "Keep the concurrent Friday preference" } : policy,
+    )
     const saved = await store.saveMealProfileConfiguration({
       chatId: CHAT,
       expectedVersion: concurrentBase.configurationVersion,
       profile: winningProfile,
-      customPolicies: concurrentBase.customPolicies,
+      customPolicies: winningPolicies,
       schedule: concurrentBase.schedule,
       location: { country: "India", city: "Bengaluru" },
     })
@@ -1009,6 +1351,9 @@ describe("createMealPlanningStore (D1, real SQL)", () => {
     releaseHydration()
     const hydratedCaller = await delayedHydration
     expect(hydratedCaller.profile.dietaryExclusions).toContain("sesame")
+    expect(hydratedCaller.customPolicies.find((policy) => policy.id === "cheat-day")?.value).toBe(
+      "Keep the concurrent Friday preference",
+    )
     expect(hydratedCaller.location).toEqual({ country: "India", city: "Bengaluru" })
     expect(hydratedCaller.configurationVersion).toBe(concurrentBase.configurationVersion + 1)
     const persisted = JSON.parse(

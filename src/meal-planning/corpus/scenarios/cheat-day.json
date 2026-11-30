@@ -102,7 +102,7 @@
         "id": "cheat-day",
         "label": "Friday cheat day",
         "scope": "persistent",
-        "value": "School-day meals are planned healthy and nutritious by default. Friday is the single scheduled exception: one indulgent treat (e.g., a sweeter breakfast, a richer dish, or a dessert) may appear that day. The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
+        "value": "The household may plan one special treat on Friday (e.g., a sweeter breakfast, a richer dish, or a dessert). The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules."
       }
     ],
     "weeklyInventory": {
@@ -418,7 +418,7 @@
           },
           "cheat-day": {
             "outcome": "satisfied",
-            "rationale": "Friday paneer paratha lunch is the single scheduled indulgent treat; the rest of the week stays healthy and nutritious."
+            "rationale": "Friday paneer paratha lunch is the single scheduled special treat."
           }
         }
       },
