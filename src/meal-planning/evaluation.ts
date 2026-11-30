@@ -121,15 +121,24 @@ export function evaluateMealPlanSelectionPatch(
       .filter((policy) => policy.scope !== "persistent" && base.policyOutcomes[policy.id])
       .map((policy) => [policy.id, base.policyOutcomes[policy.id]]),
   )
-  const previous = new Map((context.recentPolicySnapshot ?? []).map((policy) => [policy.id, adaptLegacyPolicy(policy)]))
+  const previous = new Map(
+    (context.recentPolicySnapshot ?? [])
+      .filter((policy) => policy && typeof policy === "object" && typeof policy.id === "string")
+      .map((policy) => [policy.id, adaptLegacyPolicy(policy)]),
+  )
   for (const rawPolicy of context.customPolicies) {
     const policy = adaptLegacyPolicy(rawPolicy)
     const old = previous.get(policy.id)
-    if (!customPolicySchema.safeParse(policy).success) continue
+    if (policy.scope !== "persistent" || !customPolicySchema.safeParse(policy).success) continue
+    const compatibleBaseline = old && old.scope === "persistent" && customPolicySchema.safeParse(old).success
     if (policy.rules === undefined) {
-      if ((!context.recentPolicySnapshot || (old && old.rules === undefined)) && base.policyOutcomes[policy.id])
+      if (
+        (!context.recentPolicySnapshot ||
+          (compatibleBaseline && old.rules === undefined && old.value === policy.value)) &&
+        base.policyOutcomes[policy.id]
+      )
         inherited[policy.id] = base.policyOutcomes[policy.id]
-    } else if (old && Array.isArray(old.rules)) {
+    } else if (compatibleBaseline && Array.isArray(old.rules)) {
       for (const rule of policy.rules) {
         if (rule.type !== "free-form") continue
         const prior = old.rules.find((item) => item.id === rule.id && item.type === "free-form")

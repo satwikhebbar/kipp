@@ -104,6 +104,69 @@ describe("renderPlanMessage", () => {
     expect(rendered.match(/Recipe video|https:\/\/www\.youtube\.com/g)?.length).toBe(1)
   })
 
+  it("renders only supported typed compromises with their snapshot labels and rule identities", () => {
+    const rule = (id: string) => ({
+      id,
+      type: "free-form" as const,
+      instruction: id,
+      onFailure: "warn" as const,
+      onUncertainty: "warn" as const,
+      onTradeOff: "warn" as const,
+    })
+    const policy = {
+      id: "custom",
+      label: "Saved label",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [rule("first"), rule("second"), rule("unsupported"), rule("uncertain")],
+    }
+    const legacy = { id: "legacy", label: "Saved legacy", scope: "persistent" as const, value: "Legacy rule" }
+    const claim = { outcome: "trade-off" as const, rationale: "Compromise" }
+    const result = (ruleId: string, verdict: "supported" | "contradicted" | "uncertain") => ({
+      policyId: "custom",
+      ruleId,
+      evaluator: "free-form",
+      verdict,
+      disposition: "warn" as const,
+      claim,
+    })
+    const version: MealPlanVersionRecord = {
+      ...VERSION,
+      candidate: {
+        ...CANDIDATE,
+        policyOutcomes: {
+          "custom/first": claim,
+          "custom/second": claim,
+          "custom/unsupported": claim,
+          "custom/uncertain": claim,
+          legacy: claim,
+        },
+      },
+      evaluation: {
+        ...EVALUATION,
+        policySnapshot: [policy, legacy],
+        policyRuleResults: [
+          result("first", "supported"),
+          result("second", "supported"),
+          result("unsupported", "contradicted"),
+          result("uncertain", "uncertain"),
+        ],
+      },
+    }
+    const rendered = renderPlanMessage(PLAN, version, SCHEDULE, [{ ...policy, label: "Current label" }])
+    expect(rendered).toContain("Trade-offs: Saved legacy; Saved label (first); Saved label (second)")
+    expect(rendered).not.toContain("Current label")
+    expect(rendered).not.toContain("Saved label (unsupported)")
+    expect(rendered).not.toContain("Saved label (uncertain)")
+    const historical = renderPlanMessage(
+      PLAN,
+      { ...VERSION, candidate: { ...CANDIDATE, policyOutcomes: { legacy: claim } } },
+      SCHEDULE,
+      [legacy],
+    )
+    expect(historical).toContain("Trade-offs: Saved legacy")
+  })
+
   it("escapes YouTube-controlled titles so they render literally in Markdown", () => {
     const evilGrid = grid()
     evilGrid.Mon["school-lunch"] = cell("idli", {

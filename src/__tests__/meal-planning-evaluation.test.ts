@@ -2418,6 +2418,73 @@ describe("structured meal hydration", () => {
     expect(withoutSnapshot.candidate?.policyOutcomes).toEqual({})
   })
 
+  it("inherits legacy claims only from a valid same-scope and same-instruction snapshot", () => {
+    const policy = { id: "legacy", label: "Legacy", scope: "persistent" as const, value: "Original rule" }
+    const grid = gridFrom([["Mon", "breakfast", "paratha"]])
+    const base = {
+      grid,
+      easyBuys: [],
+      policyOutcomes: { legacy: { outcome: "needs-clarification" as const, rationale: "uncertain" } },
+    }
+    const ctx = baseContext({
+      schedule: {
+        days: ["Mon"],
+        slots: [{ id: "breakfast", name: "Breakfast", packed: false, dry: false, maxCookMinutes: null }],
+      },
+      customPolicies: [policy],
+      recentPlan: grid,
+      request: { kind: "revision", text: "Keep breakfast" },
+    })
+    const evaluate = (snapshot: typeof ctx.recentPolicySnapshot) =>
+      evaluateMealPlanSelectionPatch({ grid: {} }, base, { ...ctx, recentPolicySnapshot: snapshot })
+    expect(evaluate([policy]).candidate?.policyOutcomes).toEqual(base.policyOutcomes)
+    expect(evaluate(undefined).candidate?.policyOutcomes).toEqual(base.policyOutcomes)
+    expect(evaluate([{ ...policy, value: "Different instruction" }]).candidate?.policyOutcomes).toEqual({})
+    expect(evaluate([{ ...policy, scope: "current_week" }]).candidate?.policyOutcomes).toEqual({})
+    expect(evaluate([{ ...policy, value: "" }]).candidate?.policyOutcomes).toEqual({})
+  })
+
+  it("accepts a fresh rule claim after correcting malformed inactive snapshot rules", () => {
+    const rule = {
+      id: "free",
+      type: "free-form" as const,
+      instruction: "Prefer variety",
+      onFailure: "block" as const,
+      onUncertainty: "block" as const,
+      onTradeOff: "warn" as const,
+    }
+    const policy = { id: "custom", label: "Custom", scope: "persistent" as const, value: "Reference", rules: [rule] }
+    const grid = gridFrom([["Mon", "breakfast", "paratha"]])
+    const old = { ...policy, scope: "current_week" as const, rules: [null] } as unknown as typeof policy
+    const ctx = baseContext({
+      schedule: {
+        days: ["Mon"],
+        slots: [{ id: "breakfast", name: "Breakfast", packed: false, dry: false, maxCookMinutes: null }],
+      },
+      customPolicies: [policy],
+      recentPolicySnapshot: [old],
+      recentPlan: grid,
+      request: { kind: "revision", text: "Keep breakfast" },
+    })
+    const base = {
+      grid,
+      easyBuys: [],
+      policyOutcomes: { "custom/free": { outcome: "satisfied" as const, rationale: "old" } },
+    }
+    const fresh = { "custom/free": { outcome: "satisfied" as const, rationale: "fresh" } }
+    expect(evaluateMealPlanSelectionPatch({ grid: {} }, base, ctx).candidate?.policyOutcomes).toEqual({})
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: fresh }, base, ctx).candidate?.policyOutcomes,
+    ).toEqual(fresh)
+    const malformedPersistent = { ...old, scope: "persistent" as const }
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: fresh }, base, {
+        ...ctx,
+        recentPolicySnapshot: [malformedPersistent],
+      }).candidate?.policyOutcomes,
+    ).toEqual(fresh)
+  })
+
   it("rejects an invalid changed selection before evaluating the merged revision candidate", () => {
     const context = baseContext({
       profile: { ...SEED_PROFILE, mealDefinitions: [definition], pantryBaseline: ["wheat flour"] },

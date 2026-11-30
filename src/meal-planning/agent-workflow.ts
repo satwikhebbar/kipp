@@ -248,21 +248,30 @@ export function renderHouseholdContext(context: MealPlanContext): string {
     `- Prior-night prep allowed: ${p.priorNightPrepAllowed ? "yes" : "no"}`,
     `- Pantry baseline: ${p.pantryBaseline.join(", ") || "none"}`,
   ]
-  if (context.customPolicies.length) {
-    lines.push(`- Persistent custom policies:`)
-    for (const policy of context.customPolicies) {
-      const effective = adaptLegacyPolicy(policy)
-      lines.push(`    [${policy.id}] ${policy.label}: "${policy.value}"`)
-      if (Array.isArray(effective.rules))
-        for (const rule of effective.rules) {
-          if (!rule || typeof rule !== "object") continue
-          if (rule.type === "structured")
-            lines.push(`      [${rule.id}] ${rule.evaluator}: ${JSON.stringify(rule.parameters)}; server evaluated`)
-          else if (rule.type === "free-form")
-            lines.push(
-              `      [${rule.id}] free-form: "${rule.instruction}"; submit a claim using policyId ${policy.id} and ruleId ${rule.id}`,
-            )
-        }
+  for (const scope of ["persistent", "current_week"] as const) {
+    const policies = context.customPolicies.filter((policy) => policy.scope === scope)
+    if (policies.length) {
+      lines.push(
+        scope === "persistent"
+          ? "- Persistent custom policies:"
+          : "- Current-week policies (context only; no policy claim required):",
+      )
+      for (const policy of policies) {
+        const effective = adaptLegacyPolicy(policy)
+        lines.push(`    [${policy.id}] ${policy.label}${effective.rules === undefined ? `: "${policy.value}"` : ""}`)
+        if (Array.isArray(effective.rules))
+          for (const rule of effective.rules) {
+            if (!rule || typeof rule !== "object") continue
+            if (rule.type === "structured")
+              lines.push(
+                `      [${rule.id}] ${rule.evaluator}: ${JSON.stringify(rule.parameters)}${scope === "persistent" ? "; server evaluated" : ""}`,
+              )
+            else if (rule.type === "free-form")
+              lines.push(
+                `      [${rule.id}] free-form: "${rule.instruction}"${scope === "persistent" ? `; submit a claim using policyId ${policy.id} and ruleId ${rule.id}` : ""}`,
+              )
+          }
+      }
     }
   }
   lines.push(`- Weekly inventory: ${context.weeklyInventory.items.map(renderInventoryItem).join(", ") || "none"}`)
