@@ -9,6 +9,7 @@ import { MEAL_PLANNING_AGENT_PROMPT, runMealPlanningAgentSession } from "../agen
 import { loadScenarios } from "../meal-planning/corpus/load"
 import { createEasyBuyClassifier } from "../meal-planning/easy-buy-classifier"
 import { evaluateMealPlan } from "../meal-planning/evaluation"
+import { hydrateMealPlan } from "../meal-planning/hydration"
 import { mealSessionReferences, resolveMealSessionReferences } from "../meal-planning/session-references"
 import type {
   MealCell,
@@ -691,6 +692,13 @@ describe("bounded meal-planning agent session", () => {
     const evaluation = result.messages.find(
       (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
     )
+    if (evaluation?.role !== "tool") throw new Error("Missing evaluation")
+    const evaluationText = JSON.stringify(evaluation.output)
+    if (code) expect(evaluationText).toContain(code)
+    else {
+      expect(evaluationText).not.toContain("packed_slot_unverified")
+      expect(evaluationText).not.toContain("packed_slot_semantically_unsuitable")
+    }
     expect(evaluation).toMatchObject({
       output: {
         output: {
@@ -706,6 +714,34 @@ describe("bounded meal-planning agent session", () => {
       },
     })
     expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes })
+  })
+
+  it("withholds proposed and provisional packing facts from policy evidence", () => {
+    const { ctx, candidate, toast } = toastPackingFixture()
+    ctx.provisionalMealDefinitions = [{ ...toast, id: "provisional-toast", status: "provisional" }]
+    const establishedSnack = ctx.profile.mealDefinitions?.[1]
+    if (!establishedSnack) throw new Error("Missing established snack")
+    const selections = [
+      { proposedMeal: { ...newPackedSnack.proposedMeal, suitableSlots: ["snack1"] } },
+      { provisionalMealId: "provisional-toast" },
+    ]
+    for (const selection of selections) {
+      const result = hydrateMealPlan(
+        {
+          ...candidate,
+          grid: { Mon: { snack1: selection, snack2: { mealDefinitionId: establishedSnack.id } } },
+        },
+        ctx,
+      )
+      expect(result.failures).toEqual([])
+      const meal = result.candidate?.grid.Mon.snack1
+      expect(meal).toBeDefined()
+      expect(result.packedFoodByCell.has(meal as MealCell)).toBe(false)
+      expect(result.packedFoodByCell.get(result.candidate?.grid.Mon.snack2 as MealCell)).toEqual({
+        suitable: true,
+        dry: true,
+      })
+    }
   })
 
   it("trusts a submitted revision replacement and classifies a retained packed cell", async () => {
@@ -1452,12 +1488,12 @@ describe("bounded meal-planning agent session", () => {
     const proposalMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "propose_plan",
     )
-    if (proposalMessage?.role === "tool")
-      expect(proposalMessage.output).toMatchObject({
-        ok: false,
-        category: "invalid-state",
-        rejectionCodes: ["persistent_policy_verifier_error"],
-      })
+    if (proposalMessage?.role !== "tool") throw new Error("Missing proposal rejection")
+    expect(proposalMessage.output).toMatchObject({
+      ok: false,
+      category: "invalid-state",
+      rejectionCodes: ["persistent_policy_verifier_error"],
+    })
   })
 
   it("requires needs_clarification to include every evaluator failure", async () => {

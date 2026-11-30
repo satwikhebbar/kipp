@@ -916,7 +916,7 @@ async function runPlanningSession(
           allowWeekContextUpdate: options.allowWeekContextUpdate,
           easyBuyClassifier,
           onPolicyVerification: (batch, policyOrdinal, diagnostic) =>
-            logPolicyVerification(env, event.instanceId, batch, policyOrdinal, diagnostic),
+            logPolicyVerification(env, event.instanceId, batch, policyOrdinal, diagnostic, options.occurrence, turn),
           onProviderTurnStart: (turn, messages) => logAgentTurnStart(env, event.instanceId, turn, messages),
           onProviderTurn: (turn, messages, durationMs) =>
             logAgentTurn(env, event.instanceId, turn, messages, durationMs),
@@ -1938,14 +1938,17 @@ export function logPolicyVerification(
   batch: number,
   policyOrdinal: number,
   { verdict, reason, score, choiceConfidence }: PolicyVerificationDiagnostic,
+  occurrence: string,
+  turn: number,
 ): void {
   logRuntime(env, {
     workflow,
     event: "meal-planning-policy-verification",
     outcome: verdict === "verifier-error" ? "failed" : "succeeded",
-    details: { verdict, reason },
+    details: { verdict, reason, occurrence },
     metrics: {
       batch,
+      turn,
       policyOrdinal,
       ...(score !== undefined ? { score } : {}),
       ...(choiceConfidence !== undefined ? { choiceConfidence } : {}),

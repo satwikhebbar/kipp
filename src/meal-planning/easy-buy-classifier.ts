@@ -96,6 +96,7 @@ export interface PolicyVerificationDiagnostic {
   verdict: "supported" | "contradicted" | "uncertain" | "verifier-error"
   reason:
     | PolicyFact
+    | PolicyGap
     | "claim-supported"
     | "parent-clarification"
     | "ambiguous-score"
@@ -261,10 +262,10 @@ function classifyPolicyOutcome(
       detail: `${claim} could not be verified because the verifier returned no usable verdict`,
     }
   const score = answer.noul
-  if (score >= threshold)
+  const evidence = citation?.type === "choice" ? options.get(citation.choice) : undefined
+  if (score >= threshold && evidence?.kind !== "gap")
     return { ...base, score, verdict: "supported", reason: "claim-supported", detail: `${claim} is supported` }
 
-  const evidence = citation?.type === "choice" ? options.get(citation.choice) : undefined
   const negative = score <= 1 - threshold
   if (negative && evidence?.kind === "clarification")
     return {
@@ -288,7 +289,7 @@ function classifyPolicyOutcome(
     ...base,
     score,
     verdict: "uncertain",
-    reason: negative ? "missing-evidence-choice" : "ambiguous-score",
+    reason: gap?.reason ?? (negative ? "missing-evidence-choice" : "ambiguous-score"),
     ...(gap ? { day: gap.day, slot: gap.slot } : {}),
     detail: `${claim} could not be verified. ${gap?.detail ?? "The verifier could not identify evidence supporting or contradicting the claim."}`,
   }

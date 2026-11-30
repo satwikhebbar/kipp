@@ -17,11 +17,19 @@ describe("meal-planning provider request log", () => {
         label: "Private policy label",
         policyId: "custom-policy-id",
       } as const
-      logPolicyVerification({ LOG_LEVEL: "info" }, "wf-1", 2, 1, policy)
-      logPolicyVerification({ LOG_LEVEL: "info" }, "wf-1", 3, 1, {
-        verdict: "verifier-error",
-        reason: "protocol-error",
-      })
+      logPolicyVerification({ LOG_LEVEL: "info" }, "wf-1", 2, 1, policy, "initial", 0)
+      logPolicyVerification(
+        { LOG_LEVEL: "info" },
+        "wf-1",
+        3,
+        1,
+        {
+          verdict: "verifier-error",
+          reason: "protocol-error",
+        },
+        "initial",
+        1,
+      )
       expect(log.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([
         {
           timestamp: expect.any(String),
@@ -29,8 +37,8 @@ describe("meal-planning provider request log", () => {
           workflow: "wf-1",
           event: "meal-planning-policy-verification",
           outcome: "succeeded",
-          details: { verdict: "contradicted", reason: "easy-buy" },
-          metrics: { batch: 2, policyOrdinal: 1, score: 0.02, choiceConfidence: 0.94 },
+          details: { verdict: "contradicted", reason: "easy-buy", occurrence: "initial" },
+          metrics: { batch: 2, turn: 0, policyOrdinal: 1, score: 0.02, choiceConfidence: 0.94 },
         },
         {
           timestamp: expect.any(String),
@@ -38,12 +46,12 @@ describe("meal-planning provider request log", () => {
           workflow: "wf-1",
           event: "meal-planning-policy-verification",
           outcome: "failed",
-          details: { verdict: "verifier-error", reason: "protocol-error" },
-          metrics: { batch: 3, policyOrdinal: 1 },
+          details: { verdict: "verifier-error", reason: "protocol-error", occurrence: "initial" },
+          metrics: { batch: 3, turn: 1, policyOrdinal: 1 },
         },
       ])
       log.mockClear()
-      logPolicyVerification({ LOG_LEVEL: undefined }, "wf-1", 1, 1, policy)
+      logPolicyVerification({ LOG_LEVEL: undefined }, "wf-1", 1, 1, policy, "initial", 0)
       expect(log).not.toHaveBeenCalled()
     } finally {
       log.mockRestore()

@@ -286,7 +286,8 @@ export function hydrateMealPlan(
         priorNightPrep,
       }
       cells[slotId] = cell
-      if (definition.packedFood && matchesDefinitionIngredients) packedFoodByCell.set(cell, definition.packedFood)
+      if (definition.status === "established" && definition.packedFood && matchesDefinitionIngredients)
+        packedFoodByCell.set(cell, definition.packedFood)
     }
   }
 
