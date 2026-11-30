@@ -117,17 +117,6 @@ export function evaluateMealPlanSelectionPatch(
     }
   }
   const inherited: MealPlanCandidate["policyOutcomes"] = {}
-  for (const rawPolicy of context.customPolicies) {
-    const policy = adaptLegacyPolicy(rawPolicy)
-    if (policy.scope === "persistent") continue
-    const keys =
-      policy.rules === undefined
-        ? [policy.id]
-        : Array.isArray(policy.rules)
-          ? policy.rules.flatMap((rule) => (rule?.type === "free-form" ? [policyClaimKey(policy.id, rule.id)] : []))
-          : []
-    for (const key of keys) if (base.policyOutcomes[key]) inherited[key] = base.policyOutcomes[key]
-  }
   const previous = new Map(
     (context.recentPolicySnapshot ?? [])
       .filter((policy) => policy && typeof policy === "object" && typeof policy.id === "string")
@@ -136,8 +125,12 @@ export function evaluateMealPlanSelectionPatch(
   for (const rawPolicy of context.customPolicies) {
     const policy = adaptLegacyPolicy(rawPolicy)
     const old = previous.get(policy.id)
-    if (policy.scope !== "persistent" || !customPolicySchema.safeParse(policy).success) continue
-    const compatibleBaseline = old && old.scope === "persistent" && customPolicySchema.safeParse(old).success
+    if (policy.scope !== "persistent" && policy.rules === undefined) {
+      if (base.policyOutcomes[policy.id]) inherited[policy.id] = base.policyOutcomes[policy.id]
+      continue
+    }
+    if (!customPolicySchema.safeParse(policy).success) continue
+    const compatibleBaseline = old && old.scope === policy.scope && customPolicySchema.safeParse(old).success
     if (policy.rules === undefined) {
       if (
         (!context.recentPolicySnapshot ||

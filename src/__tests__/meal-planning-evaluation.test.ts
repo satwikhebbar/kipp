@@ -2580,6 +2580,7 @@ describe("structured meal hydration", () => {
     }
     const ctx = baseContext({
       customPolicies: [typed, legacy, persistent],
+      recentPolicySnapshot: [typed],
       recentPlan: grid,
       request: { kind: "revision", text: "Keep breakfast" },
     })
@@ -2590,6 +2591,30 @@ describe("structured meal hydration", () => {
     expect(
       evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: {} }, base, ctx).candidate?.policyOutcomes,
     ).toEqual({})
+    const inherit = (snapshot: typeof ctx.recentPolicySnapshot) =>
+      evaluateMealPlanSelectionPatch({ grid: {} }, base, { ...ctx, recentPolicySnapshot: snapshot }).candidate
+        ?.policyOutcomes
+    expect(inherit(undefined)).toEqual({ legacy: claim })
+    expect(inherit([{ ...typed, rules: [{ ...rule, instruction: "Different" }] }])).toEqual({ legacy: claim })
+    expect(inherit([{ ...typed, scope: "persistent" }])).toEqual({ legacy: claim })
+    expect(inherit([{ ...typed, rules: [{ ...rule, id: "other" }] }])).toEqual({ legacy: claim })
+    expect(
+      inherit([
+        {
+          ...typed,
+          rules: [
+            {
+              id: "free",
+              type: "structured",
+              evaluator: "weekly-dish-limit-v1",
+              parameters: { maxAppearances: 2 },
+              onFailure: "block",
+              onUncertainty: "block",
+            },
+          ],
+        },
+      ]),
+    ).toEqual({ legacy: claim })
   })
 
   it("inherits legacy claims only from a valid same-scope and same-instruction snapshot", () => {
