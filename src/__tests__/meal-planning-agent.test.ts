@@ -1674,6 +1674,8 @@ describe("bounded meal-planning agent session", () => {
   it.each([
     "truthful rationale",
     "bare feedback reference",
+    "malformed current-week rules with a bare claim",
+    "malformed current-week rules with a typed claim",
   ] as const)("checks cited outcome rationales through the revision proposal tool (%s)", async (rationaleCase) => {
     const candidate = passingCandidate()
     const feedback = {
@@ -1688,18 +1690,37 @@ describe("bounded meal-planning agent session", () => {
       scope: "current_week" as const,
       value: "Avoid paneer in household meals.",
     }
+    const typedClaim = rationaleCase === "malformed current-week rules with a typed claim"
+    const malformedRules = rationaleCase.startsWith("malformed current-week")
+    const policyWithRules = malformedRules
+      ? ({
+          ...policy,
+          rules: [
+            null,
+            {
+              id: "avoid",
+              type: "free-form",
+              instruction: policy.value,
+              onFailure: "warn",
+              onUncertainty: "warn",
+              onTradeOff: "warn",
+            },
+          ],
+        } as unknown as typeof policy)
+      : policy
+    const claimId = typedClaim ? `${policy.id}/avoid` : policy.id
     const rationale =
-      rationaleCase === "truthful rationale"
-        ? "tg-rationale: kept paratha because paneer is unavailable this week."
-        : "tg-rationale"
-    candidate.policyOutcomes[policy.id] = { outcome: "trade-off", rationale }
+      rationaleCase === "bare feedback reference"
+        ? "tg-rationale"
+        : "tg-rationale: kept paratha because paneer is unavailable this week."
+    candidate.policyOutcomes[claimId] = { outcome: "trade-off", rationale }
     const revisionContext = contextWithCandidateDefinitions(
       context({
         request: { kind: "revision", text: feedback.text },
         feedbackItems: [feedback],
         recentPlan: structuredClone(candidate.grid),
         feedbackReferencePlan: structuredClone(candidate.grid),
-        customPolicies: [policy],
+        customPolicies: [policyWithRules],
         weeklyInventory: { items: [{ name: "paneer", status: "unavailable" as const }], notes: [] },
         profile: { ...context().profile, dietaryExclusions: ["paneer"] },
       }),
@@ -1773,7 +1794,7 @@ describe("bounded meal-planning agent session", () => {
       ],
       citedOutcomes: [
         expect.objectContaining({
-          policyId: policy.id,
+          policyId: claimId,
           policy: policy.value,
           outcome: "trade-off",
           rationale,
@@ -1782,7 +1803,9 @@ describe("bounded meal-planning agent session", () => {
     })
     expect(decisionCalls).toBe(1)
     expect(capturedQuestionIds).not.toContain("persistent_policy_0")
-    expect(result.terminal?.kind).toBe(rationaleCase === "truthful rationale" ? "propose_plan" : "needs_clarification")
+    expect(result.terminal?.kind).toBe(
+      rationaleCase === "bare feedback reference" ? "needs_clarification" : "propose_plan",
+    )
     if (rationaleCase === "bare feedback reference") {
       const proposalMessage = result.messages.find(
         (message) => message.role === "tool" && message.name === "propose_plan",

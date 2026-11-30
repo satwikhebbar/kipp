@@ -154,6 +154,11 @@ it("renders effective typed instructions and keeps current-week rules out of the
   expect(persistent).not.toContain("week-only")
   expect(week).toContain('free-form: "Use fresh spinach"')
   expect(week).not.toContain("submit a claim using policyId week-only")
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain("each applicable persistent free-form rule using its ruleId")
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain(
+    "each applicable persistent legacy policy using its policyId without a ruleId",
+  )
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain("Current-week policies are context only and require no claim")
 })
 
 it("requires the planner to self-check singular ingredient names", () => {
