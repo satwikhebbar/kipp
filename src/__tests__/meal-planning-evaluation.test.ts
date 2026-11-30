@@ -2559,6 +2559,39 @@ describe("structured meal hydration", () => {
     expect(withoutSnapshot.candidate?.policyOutcomes).toEqual({})
   })
 
+  it("inherits current-week rule claims and legacy claims when revision outcomes are omitted", () => {
+    const rule = {
+      id: "free",
+      type: "free-form" as const,
+      instruction: "Prefer variety",
+      onFailure: "block" as const,
+      onUncertainty: "block" as const,
+      onTradeOff: "warn" as const,
+    }
+    const typed = { id: "week", label: "Week", scope: "current_week" as const, value: "Variety", rules: [rule] }
+    const legacy = { id: "legacy", label: "Legacy", scope: "current_week" as const, value: "Simple" }
+    const persistent = { ...typed, id: "persistent", scope: "persistent" as const }
+    const grid = gridFrom([["Mon", "breakfast", "paratha"]])
+    const claim = { outcome: "satisfied" as const, rationale: "saved" }
+    const base = {
+      grid,
+      easyBuys: [],
+      policyOutcomes: { "week/free": claim, legacy: claim, "persistent/free": claim, "week/obsolete": claim },
+    }
+    const ctx = baseContext({
+      customPolicies: [typed, legacy, persistent],
+      recentPlan: grid,
+      request: { kind: "revision", text: "Keep breakfast" },
+    })
+    expect(evaluateMealPlanSelectionPatch({ grid: {} }, base, ctx).candidate?.policyOutcomes).toEqual({
+      "week/free": claim,
+      legacy: claim,
+    })
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: {} }, base, ctx).candidate?.policyOutcomes,
+    ).toEqual({})
+  })
+
   it("inherits legacy claims only from a valid same-scope and same-instruction snapshot", () => {
     const policy = { id: "legacy", label: "Legacy", scope: "persistent" as const, value: "Original rule" }
     const grid = gridFrom([["Mon", "breakfast", "paratha"]])

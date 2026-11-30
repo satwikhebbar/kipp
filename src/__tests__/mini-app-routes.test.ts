@@ -1081,6 +1081,22 @@ describe("Mini App HTTP boundary", () => {
       expect(editors).toHaveLength(2)
       expect(JSON.parse(editors[0].value)).toEqual(unknown)
       expect(JSON.parse(editors[1].value)).toEqual(missing)
+      editors[0].value = "["
+      editors[1].value = "{"
+      expect(
+        app?.querySelectorAll(".settings-rule")[0]?.querySelector('button[data-action="remove-rule"]'),
+      ).not.toBeNull()
+      app
+        ?.querySelectorAll(".settings-rule")[0]
+        ?.querySelector('button[data-action="remove-rule"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      expect(app?.querySelectorAll(".settings-rule")).toHaveLength(1)
+      const remaining = app?.querySelector('[data-rule="raw"]') as unknown as { value: string }
+      expect(remaining.value).toBe("{")
+      submit()
+      expect(app?.textContent).toContain("Correct the invalid rule JSON")
+      click('button[data-action="reload"]')
+      await settle()
       submit()
       await settle()
       expect(submissions.at(-1)?.customPolicies[0].rules).toEqual([unknown, missing])

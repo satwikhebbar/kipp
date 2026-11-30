@@ -701,6 +701,28 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it.each([
+    "meal-retry-load-profile-0",
+    "meal-retry-admit-0",
+  ])("leaves the retry unsettled when %s is interrupted", async (interruptedStep) => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === interruptedStep) throw new Error("Aborting engine: User called pause")
+      return fn()
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("Aborting engine: User called pause")
+    expect(step.do.mock.calls.map(([name]) => name)).not.toContain("meal-retry-settle-rejection")
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("pending")
+  })
+
   it("reconciles a retry that exhausted its pre-entry and settlement steps before it could take the lease", async () => {
     const { env, db, network } = runtimeEnv({})
     const wf = mealWorkflowBinding()

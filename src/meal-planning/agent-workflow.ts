@@ -652,7 +652,8 @@ async function prepareMealGeneration(
       rejection = outcome
       break
     }
-  } catch {
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
     logRuntime(env, {
       workflow: generationId,
       event: "meal-retry-entry",
