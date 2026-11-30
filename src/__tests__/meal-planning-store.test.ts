@@ -1651,6 +1651,53 @@ describe.each([
     },
   ],
 ] as const)("Mini App durable contracts (%s)", (_name, makeStore) => {
+  it("round-trips immutable policy snapshots and rule results across plan versions", async () => {
+    const store = await makeStore()
+    const snapshot = [
+      {
+        id: "custom",
+        label: "Original label",
+        scope: "persistent" as const,
+        value: "Original",
+        rules: [
+          {
+            id: "default",
+            type: "free-form" as const,
+            instruction: "Original",
+            onFailure: "block" as const,
+            onUncertainty: "warn" as const,
+            onTradeOff: "warn" as const,
+          },
+        ],
+      },
+    ]
+    const result = {
+      ...evaluation(),
+      policySnapshot: snapshot,
+      policyRuleResults: [
+        {
+          policyId: "custom",
+          ruleId: "default",
+          evaluator: "free-form",
+          verdict: "supported" as const,
+          disposition: "none" as const,
+        },
+      ],
+    }
+    await createPlan(store, createInput({ evaluation: result }))
+    snapshot[0].label = "Changed after save"
+    expect((await store.activePlan(CHAT))?.version.evaluation.policySnapshot?.[0].label).toBe("Original label")
+    const revisedSnapshot = [{ ...snapshot[0], label: "Revision label" }]
+    const promoted = await store.promotePlanVersion(
+      promoteInput({ evaluation: { ...result, policySnapshot: revisedSnapshot } }),
+    )
+    expect(promoted.ok).toBe(true)
+    expect((await store.activePlan(CHAT))?.version.evaluation).toMatchObject({
+      policySnapshot: revisedSnapshot,
+      policyRuleResults: result.policyRuleResults,
+    })
+  })
+
   it("saves full profile configuration with an optimistic version CAS", async () => {
     const store = await makeStore()
     const original = await store.loadOrCreateProfile(CHAT)

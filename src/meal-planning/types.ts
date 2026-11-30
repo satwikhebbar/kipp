@@ -15,6 +15,7 @@ export const FAILURE_CODES = [
   "use_early_ignored",
   "dish_repeated",
   "missing_policy_outcome",
+  "invalid_policy_configuration",
   "persistent_policy_outcome_unsubstantiated",
   "persistent_policy_outcome_unverified",
   "unscoped_cell_changed",
@@ -264,6 +265,8 @@ export interface MealPlanContext {
   weeklyExceptions: WeeklyExceptions
   /** Current week's base grid for revision diff and feedback scope checks. */
   recentPlan?: MealGrid | null
+  /** Effective policy metadata captured with the revision base, if available. */
+  recentPolicySnapshot?: CustomPolicy[]
   /** Plan the parent reviewed; resolves explicit moves from cells removed by a context update. */
   feedbackReferencePlan?: MealGrid | null
   /** Shopping list from the plan the parent reviewed; compared with the final revision list. */
@@ -376,12 +379,27 @@ export interface MealPlanFailure {
   day?: string
   slot?: string
   detail: string
+  policyId?: string
+  ruleId?: string
+}
+
+export interface PolicyRuleResult {
+  policyId: string
+  ruleId: string
+  evaluator: string
+  verdict: "satisfied" | "violated" | "supported" | "contradicted" | "uncertain"
+  disposition: "block" | "warn" | "none"
+  evidence?: unknown
+  claim?: PolicyOutcome
+  score?: number
 }
 
 export interface MealPlanEvaluation {
   pass: boolean
   failures: MealPlanFailure[]
   measurements: MealPlanMeasurements
+  policyRuleResults?: PolicyRuleResult[]
+  policySnapshot?: CustomPolicy[]
 }
 
 export interface MealPlanFailureExpectation {

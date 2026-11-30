@@ -88,8 +88,10 @@ function cellMarkers(version: MealPlanVersionRecord, dish: string, priorNightPre
 
 /** Returns the labels of every policy carrying a material trade-off, in policy order. */
 function materialTradeOffs(version: MealPlanVersionRecord, customPolicies: CustomPolicy[]): string[] {
-  const labels = new Map(customPolicies.map((policy) => [policy.id, policy.label]))
+  const labels = new Map(
+    (version.evaluation.policySnapshot ?? customPolicies).map((policy) => [policy.id, policy.label]),
+  )
   return Object.entries(version.candidate.policyOutcomes)
     .filter(([, outcome]) => outcome.outcome === "trade-off")
-    .map(([id]) => labels.get(id) ?? id)
+    .map(([id]) => labels.get(id.split("/")[0]) ?? id)
 }

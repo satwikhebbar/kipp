@@ -1,6 +1,8 @@
 import { z } from "zod"
 import { evaluateMealPlanSelection, evaluateMealPlanSelectionPatch } from "../meal-planning/evaluation"
+import { adaptLegacyPolicy, customPolicySchema, policyClaimKey } from "../meal-planning/policy-rules"
 import type {
+  CustomPolicy,
   MealPlanCandidate,
   MealPlanContext,
   MealPlanSelectionCandidate,
@@ -179,6 +181,7 @@ const gridDayWireSchema = z
 const policyOutcomeWireSchema = z
   .object({
     policyId: z.string().min(1),
+    ruleId: z.string().min(1).optional(),
     outcome: z.enum(POLICY_OUTCOMES),
     rationale: z.string(),
   })
@@ -205,7 +208,7 @@ export type MealPlanSelectionWirePatch = z.infer<typeof mealPlanSelectionWirePat
 /** Converts strict-schema-compatible provider data to the established internal map form. */
 export function mealPlanSelectionCandidateFromWire(
   candidate: MealPlanSelectionWireCandidate,
-  policyIds: readonly string[],
+  policyIds: readonly (string | CustomPolicy)[],
 ): MealPlanSelectionCandidate {
   return {
     grid: gridFromWire(candidate.days),
@@ -217,7 +220,7 @@ export function mealPlanSelectionCandidateFromWire(
 /** Converts a provider revision payload to the established map-shaped patch form. */
 export function mealPlanSelectionPatchFromWire(
   candidate: MealPlanSelectionWirePatch,
-  policyIds: readonly string[],
+  policyIds: readonly (string | CustomPolicy)[],
 ): MealPlanSelectionPatch {
   return {
     grid: gridFromWire(candidate.days),
@@ -234,7 +237,10 @@ export function mealPlanSelectionCandidateToWire(
   return {
     days: gridToWire(candidate.grid),
     easyBuys: candidate.easyBuys,
-    policyOutcomes: Object.entries(candidate.policyOutcomes).map(([policyId, outcome]) => ({ policyId, ...outcome })),
+    policyOutcomes: Object.entries(candidate.policyOutcomes).map(([key, outcome]) => {
+      const [policyId, ruleId] = key.split("/")
+      return { policyId, ...(ruleId ? { ruleId } : {}), ...outcome }
+    }),
   }
 }
 
@@ -245,10 +251,10 @@ export function mealPlanSelectionPatchToWire(candidate: MealPlanSelectionPatch):
     ...(candidate.policyOutcomes === undefined
       ? {}
       : {
-          policyOutcomes: Object.entries(candidate.policyOutcomes).map(([policyId, outcome]) => ({
-            policyId,
-            ...outcome,
-          })),
+          policyOutcomes: Object.entries(candidate.policyOutcomes).map(([key, outcome]) => {
+            const [policyId, ruleId] = key.split("/")
+            return { policyId, ...(ruleId ? { ruleId } : {}), ...outcome }
+          }),
         }),
   }
 }
@@ -311,15 +317,30 @@ function selectionFromWire(
 /** Policy outcomes from wire. */
 function policyOutcomesFromWire(
   outcomes: readonly z.infer<typeof policyOutcomeWireSchema>[],
-  policyIds: readonly string[],
+  policyIds: readonly (string | CustomPolicy)[],
 ): MealPlanSelectionCandidate["policyOutcomes"] {
-  const allowed = new Set(policyIds)
+  const allowed = new Map(
+    policyIds.map((item) =>
+      typeof item === "string" ? ([item, null] as const) : ([item.id, adaptLegacyPolicy(item)] as const),
+    ),
+  )
   const result: MealPlanSelectionCandidate["policyOutcomes"] = {}
-  for (const { policyId, outcome, rationale } of outcomes) {
+  for (const { policyId, ruleId, outcome, rationale } of outcomes) {
     if (!allowed.has(policyId)) throw new ToolHandlerError("unknown policy in meal-plan tool input", "invalid-state")
-    if (Object.hasOwn(result, policyId))
+    const policy = allowed.get(policyId)
+    if (policy && customPolicySchema.safeParse(policy).success) {
+      if (policy.rules !== undefined) {
+        const selected = policy.rules.find(
+          (rule) => rule.id === (ruleId ?? (policy.id === "relevant-variety" ? "default" : "")),
+        )
+        if (!selected || selected.type !== "free-form")
+          throw new ToolHandlerError("unknown or structured policy rule in meal-plan tool input", "invalid-state")
+      } else if (ruleId) throw new ToolHandlerError("unknown policy rule in meal-plan tool input", "invalid-state")
+    }
+    const key = policyClaimKey(policyId, ruleId)
+    if (Object.hasOwn(result, key))
       throw new ToolHandlerError("duplicate policy outcome in meal-plan tool input", "invalid-state")
-    Object.defineProperty(result, policyId, {
+    Object.defineProperty(result, key, {
       value: { outcome, rationale },
       enumerable: true,
       configurable: true,
@@ -335,6 +356,8 @@ const failureSchema = z
     day: z.string().optional(),
     slot: z.string().optional(),
     detail: z.string(),
+    policyId: z.string().optional(),
+    ruleId: z.string().optional(),
   })
   .strict()
 
@@ -357,6 +380,23 @@ export const mealPlanEvaluationSchema = z
     pass: z.boolean(),
     failures: z.array(failureSchema),
     measurements: measurementsSchema,
+    policyRuleResults: z
+      .array(
+        z
+          .object({
+            policyId: z.string(),
+            ruleId: z.string(),
+            evaluator: z.string(),
+            verdict: z.enum(["satisfied", "violated", "supported", "contradicted", "uncertain"]),
+            disposition: z.enum(["block", "warn", "none"]),
+            evidence: z.unknown().optional(),
+            claim: policyOutcomeSchema.optional(),
+            score: z.number().optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    policySnapshot: z.array(z.unknown()).optional(),
   })
   .strict()
 
@@ -480,7 +520,7 @@ export function createEvaluateMealPlanTool(
   resolveReferences?: <T extends MealPlanSelectionCandidate | MealPlanSelectionPatch>(candidate: T) => T,
 ): ToolDefinition {
   const isRevision = revisionBase !== undefined
-  const policyIds = context.customPolicies.map((policy) => policy.id)
+  const policyIds = context.customPolicies
   return {
     name: MEAL_PLANNING_TOOL.EVALUATE,
     description: isRevision

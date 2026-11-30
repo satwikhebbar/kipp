@@ -38,6 +38,55 @@ describe("deterministic easy-buy token matching", () => {
 })
 
 describe("easy-buy classifier", () => {
+  it.each([
+    [{ type: "choice", choice: "supported", probabilities: { supported: 0.95 } }, "supported"],
+    [{ type: "choice", choice: "contradicted", probabilities: { contradicted: 0.95 } }, "contradicted"],
+    [{ type: "choice", choice: "uncertain", probabilities: { uncertain: 0.99 } }, "uncertain"],
+    [{ type: "choice", choice: "contradicted", probabilities: { contradicted: 0.55 } }, "uncertain"],
+    [{ type: "choice", choice: "supported" }, "uncertain"],
+  ] as const)("classifies typed clarification with affirmative evidence: %s", async (answer, verdict) => {
+    const questionsSeen: unknown[] = []
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        questionsSeen.push(questions)
+        return {
+          id: "id",
+          model: "model",
+          provider: "provider",
+          answers: { persistent_policy_0: answer },
+          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const result = await createEasyBuyClassifier(decisions).classify(
+      [],
+      [],
+      [
+        {
+          policyId: "variety",
+          ruleId: "default",
+          label: "Variety",
+          value: "Only repeat favourites",
+          outcome: "needs-clarification",
+          rationale: "unsure",
+          easyBuys: [],
+          weeklyInventory: { items: [], notes: [] },
+          priorWeekPlanCells: [],
+          planCells: [],
+          favouriteMarkers: { paratha: false },
+        },
+      ],
+    )
+    expect(result.typedPolicyResults).toMatchObject([{ policyId: "variety", ruleId: "default", verdict }])
+    expect(questionsSeen[0]).toMatchObject({
+      persistent_policy_0: {
+        type: "choice",
+        criteria: { supported: expect.any(String), contradicted: expect.any(String), uncertain: expect.any(String) },
+        instructions: { favouriteMarkers: { paratha: false } },
+      },
+    })
+  })
+
   it("accepts plain and roasted peanuts without an uncertain semantic decision", async () => {
     const decisions = decisionsReturning([])
     const spy = vi.spyOn(decisions, "decide")

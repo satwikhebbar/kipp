@@ -177,7 +177,9 @@ describe("meal-planning evaluator", () => {
     const inheritedPolicyContext = baseContext({
       customPolicies: [...baseContext().customPolicies, { ...savedPolicy, id: "constructor" }],
     })
-    expect(failureCodes(evaluateMealPlan(baseCandidate(), inheritedPolicyContext))).toContain("missing_policy_outcome")
+    expect(failureCodes(evaluateMealPlan(baseCandidate(), inheritedPolicyContext))).toContain(
+      "invalid_policy_configuration",
+    )
   })
 
   it.each([
@@ -456,6 +458,76 @@ describe("meal-planning evaluator", () => {
     expect(evaluateMealPlan(aliasCandidate, primaryFavoriteContext).pass).toBe(true)
   })
 
+  it("evaluates typed repetition limits with identity, evidence and dispositions", () => {
+    const rule = {
+      id: "limit",
+      type: "structured" as const,
+      evaluator: "weekly-dish-limit-v1" as const,
+      parameters: { maxAppearances: 2 },
+      onFailure: "warn" as const,
+      onUncertainty: "block" as const,
+    }
+    const policy = { id: "variety", label: "Variety", scope: "persistent" as const, value: "Variety", rules: [rule] }
+    const context = baseContext({
+      schedule: {
+        days: ["Mon", "Tue", "Wed"],
+        slots: [{ id: "breakfast", name: "Breakfast", packed: false, dry: false, maxCookMinutes: null }],
+      },
+      profile: { ...baseContext().profile, foodPreferences: { favourites: ["paratha"], avoid: [] } },
+      customPolicies: [policy],
+    })
+    const candidate: MealPlanCandidate = {
+      grid: gridFrom([
+        ["Mon", "breakfast", "paratha"],
+        ["Tue", "breakfast", "paratha"],
+        ["Wed", "breakfast", "paratha"],
+      ]),
+      easyBuys: [],
+      policyOutcomes: {},
+    }
+    const warned = evaluateMealPlan(candidate, context)
+    expect(warned.pass).toBe(true)
+    expect(warned.policyRuleResults).toMatchObject([
+      {
+        policyId: "variety",
+        ruleId: "limit",
+        verdict: "violated",
+        disposition: "warn",
+        evidence: [
+          {
+            dish: "paratha",
+            count: 3,
+            limit: 2,
+            cells: [
+              { day: "Mon", slot: "breakfast" },
+              { day: "Tue", slot: "breakfast" },
+              { day: "Wed", slot: "breakfast" },
+            ],
+          },
+        ],
+      },
+    ])
+    const blocked = evaluateMealPlan(candidate, {
+      ...context,
+      customPolicies: [{ ...policy, rules: [{ ...rule, onFailure: "block" }] }],
+    })
+    expect(blocked.failures).toContainEqual(
+      expect.objectContaining({ code: "dish_repeated", policyId: "variety", ruleId: "limit" }),
+    )
+    const exact = evaluateMealPlan(candidate, {
+      ...context,
+      customPolicies: [{ ...policy, rules: [{ ...rule, parameters: { maxAppearances: 3 } }] }],
+    })
+    expect(exact.policyRuleResults).toMatchObject([{ verdict: "satisfied", disposition: "none" }])
+    const invalid = evaluateMealPlan(candidate, {
+      ...context,
+      customPolicies: [{ ...policy, rules: [{ ...rule, evaluator: "unknown" }] } as unknown as typeof policy],
+    })
+    expect(invalid.failures).toContainEqual(
+      expect.objectContaining({ code: "invalid_policy_configuration", policyId: "variety", ruleId: "limit" }),
+    )
+  })
+
   it("caps favourite dish repeats at two appearances when relevant variety is active", () => {
     const context = baseContext({
       schedule: {
@@ -468,7 +540,7 @@ describe("meal-planning evaluator", () => {
           id: "relevant-variety",
           label: "Relevant variety",
           scope: "persistent",
-          value: "Repeat a dish at most twice, and only when it is marked as a favourite.",
+          value: "Repeat a dish at most twice in the plan, and only when it is marked as a favourite.",
         },
       ],
     })
@@ -2283,6 +2355,67 @@ describe("structured meal hydration", () => {
     })
     expect(result.candidate?.easyBuys).toEqual(["apple"])
     expect(result.candidate?.policyOutcomes).toEqual(base.policyOutcomes)
+  })
+
+  it("counts retained revision cells and inherits only claims matching the saved rule", () => {
+    const rule = {
+      id: "free",
+      type: "free-form" as const,
+      instruction: "Prefer variety",
+      onFailure: "block" as const,
+      onUncertainty: "block" as const,
+      onTradeOff: "warn" as const,
+    }
+    const limit = {
+      id: "limit",
+      type: "structured" as const,
+      evaluator: "weekly-dish-limit-v1" as const,
+      parameters: { maxAppearances: 2 },
+      onFailure: "block" as const,
+      onUncertainty: "block" as const,
+    }
+    const policy = {
+      id: "variety",
+      label: "Variety",
+      scope: "persistent" as const,
+      value: "Variety",
+      rules: [rule, limit],
+    }
+    const grid = gridFrom([
+      ["Mon", "breakfast", "paratha"],
+      ["Tue", "breakfast", "paratha"],
+      ["Wed", "breakfast", "paratha"],
+    ])
+    const base = {
+      grid,
+      easyBuys: [],
+      policyOutcomes: { "variety/free": { outcome: "satisfied" as const, rationale: "ok" } },
+    }
+    const ctx = baseContext({
+      schedule: {
+        days: ["Mon", "Tue", "Wed"],
+        slots: [{ id: "breakfast", name: "Breakfast", packed: false, dry: false, maxCookMinutes: null }],
+      },
+      profile: { ...baseContext().profile, foodPreferences: { favourites: ["paratha"], avoid: [] } },
+      customPolicies: [policy],
+      recentPolicySnapshot: [policy],
+      recentPlan: grid,
+      request: { kind: "revision", text: "Keep breakfast" },
+    })
+    const same = evaluateMealPlanSelectionPatch({ grid: {} }, base, ctx)
+    expect(same.candidate?.policyOutcomes).toEqual(base.policyOutcomes)
+    expect(same.evaluation.failures).toContainEqual(expect.objectContaining({ code: "dish_repeated", ruleId: "limit" }))
+    const changed = evaluateMealPlanSelectionPatch({ grid: {} }, base, {
+      ...ctx,
+      customPolicies: [{ ...policy, rules: [{ ...rule, instruction: "A different instruction" }, limit] }],
+    })
+    expect(changed.candidate?.policyOutcomes).toEqual({})
+    expect(changed.evaluation.failures).toContainEqual(expect.objectContaining({ code: "missing_policy_outcome" }))
+    const withoutSnapshot = evaluateMealPlanSelectionPatch({ grid: {} }, base, {
+      ...ctx,
+      recentPolicySnapshot: undefined,
+    })
+    expect(withoutSnapshot.candidate?.policyOutcomes).toEqual({})
   })
 
   it("rejects an invalid changed selection before evaluating the merged revision candidate", () => {

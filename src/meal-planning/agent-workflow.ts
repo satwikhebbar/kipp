@@ -32,6 +32,7 @@ import {
   MEAL_STALE_PLAN,
   renderPlanLaunchMessage,
 } from "./messages"
+import { adaptLegacyPolicy } from "./policy-rules"
 import { validateMealSchedule } from "./schedule"
 import { mealSessionReferences } from "./session-references"
 import {
@@ -250,7 +251,18 @@ export function renderHouseholdContext(context: MealPlanContext): string {
   if (context.customPolicies.length) {
     lines.push(`- Persistent custom policies:`)
     for (const policy of context.customPolicies) {
+      const effective = adaptLegacyPolicy(policy)
       lines.push(`    [${policy.id}] ${policy.label}: "${policy.value}"`)
+      if (Array.isArray(effective.rules))
+        for (const rule of effective.rules) {
+          if (!rule || typeof rule !== "object") continue
+          if (rule.type === "structured")
+            lines.push(`      [${rule.id}] ${rule.evaluator}: ${JSON.stringify(rule.parameters)}; server evaluated`)
+          else if (rule.type === "free-form")
+            lines.push(
+              `      [${rule.id}] free-form: "${rule.instruction}"; submit a claim using policyId ${policy.id} and ruleId ${rule.id}`,
+            )
+        }
     }
   }
   lines.push(`- Weekly inventory: ${context.weeklyInventory.items.map(renderInventoryItem).join(", ") || "none"}`)
@@ -1309,6 +1321,7 @@ async function runRevision(
     weeklyInventory: active.plan.weeklyInventory,
     weeklyExceptions: active.plan.weeklyExceptions,
     recentPlan: revisionBaseCandidate.grid,
+    recentPolicySnapshot: active.version.evaluation.policySnapshot,
     feedbackReferencePlan: active.version.candidate.grid,
     feedbackReferenceEasyBuys: active.version.candidate.easyBuys,
     priorWeekPlan: priorWeek?.version.candidate.grid ?? null,

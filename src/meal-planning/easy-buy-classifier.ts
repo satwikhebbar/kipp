@@ -22,6 +22,7 @@ export interface EasyBuyClassification {
   unverifiedPolicyOutcomes: PersistentPolicyClassification[]
   unaddressedFeedback: FeedbackClassification[]
   unverifiedFeedback: FeedbackClassification[]
+  typedPolicyResults?: TypedPolicyClassification[]
   usage: DecisionUsage
 }
 
@@ -45,9 +46,15 @@ export interface PackedMealClassification {
 /** A persistent outcome claim and the complete hydrated plan evidence used to judge it. */
 export interface PersistentPolicyCheck {
   policyId: string
+  ruleId?: string
+  claimKey?: string
+  onFailure?: "block" | "warn"
+  onUncertainty?: "block" | "warn"
+  onTradeOff?: "block" | "warn"
+  favouriteMarkers?: Record<string, boolean>
   label: string
   value: string
-  outcome: "satisfied" | "trade-off"
+  outcome: "satisfied" | "trade-off" | "needs-clarification"
   rationale: string
   easyBuys: readonly string[]
   weeklyInventory: WeeklyInventory
@@ -55,6 +62,7 @@ export interface PersistentPolicyCheck {
     day: string
     slot: string
     dish: string
+    identity?: string
     ingredients: readonly string[]
     cookMinutes: number
     priorNightPrep: boolean
@@ -63,10 +71,18 @@ export interface PersistentPolicyCheck {
     day: string
     slot: string
     dish: string
+    identity?: string
     ingredients: readonly string[]
     cookMinutes: number
     priorNightPrep: boolean
   }[]
+}
+
+export interface TypedPolicyClassification {
+  policyId: string
+  ruleId: string
+  verdict: "supported" | "contradicted" | "uncertain"
+  score?: number
 }
 
 export interface PersistentPolicyClassification {
@@ -197,6 +213,8 @@ export function createEasyBuyClassifier(
           instructions: {
             question: `Does the hydrated plan support the recorded ${policy.outcome} claim for persistent policy "${policy.label}"? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Judge the claim against the policy text, rationale, and both current and prior-week plan evidence. When comparing a repeated snack, match the same weekday and slot. Do not treat the existence of a rationale as proof.`,
             policyId: policy.policyId,
+            ruleId: policy.ruleId,
+            favouriteMarkers: policy.favouriteMarkers,
             policy: policy.value,
             recordedOutcome: policy.outcome,
             rationale: policy.rationale,
@@ -208,6 +226,30 @@ export function createEasyBuyClassifier(
           criteria: {
             true: "The hydrated plan evidence supports the recorded outcome and rationale for this persistent policy.",
             false: "The hydrated plan contradicts or does not support the recorded outcome or rationale.",
+          },
+        }
+      })
+      persistentPolicies.forEach((policy, index) => {
+        if (!policy.ruleId || policy.outcome !== "needs-clarification") return
+        questions[`persistent_policy_${index}`] = {
+          type: "choice",
+          instructions: {
+            question:
+              "Assess this rule against the plan. Select uncertain whenever evidence is missing, ambiguous, or conflicting.",
+            policy: policy.value,
+            rationale: policy.rationale,
+            favouriteMarkers: policy.favouriteMarkers,
+            planCells: policy.planCells,
+            priorWeekPlanCells: policy.priorWeekPlanCells,
+            weeklyInventory: policy.weeklyInventory,
+            easyBuys: policy.easyBuys,
+          },
+          criteria: {
+            supported: "Affirmative evidence shows the plan meets the rule.",
+            contradicted:
+              "Affirmative evidence shows a concrete violation, including a repeated dish marked not favourite when repetition requires a favourite.",
+            uncertain:
+              "Evidence is missing, ambiguous, or conflicting, so neither compliance nor violation can be established.",
           },
         }
       })
@@ -282,11 +324,44 @@ export function createEasyBuyClassifier(
           })
         }
       })
+      const typedPolicyResults: TypedPolicyClassification[] = []
       const unsupportedPolicyOutcomes: PersistentPolicyClassification[] = []
       const unverifiedPolicyOutcomes: PersistentPolicyClassification[] = []
       persistentPolicies.forEach((policy, index) => {
         const base = { policyId: policy.policyId, label: policy.label }
         const answer = result.answers[`persistent_policy_${index}`]
+        if (policy.ruleId) {
+          let verdict: TypedPolicyClassification["verdict"] = "uncertain"
+          let score: number | undefined
+          if (policy.outcome === "needs-clarification" && answer?.type === "choice") {
+            const probability = answer.probabilities?.[answer.choice]
+            if (typeof probability === "number" && Number.isFinite(probability) && probability >= 0 && probability <= 1)
+              score = probability
+            if (
+              (answer.choice === "supported" || answer.choice === "contradicted") &&
+              score !== undefined &&
+              score >= threshold
+            )
+              verdict = answer.choice
+          } else if (
+            policy.outcome !== "needs-clarification" &&
+            answer?.type === "noul" &&
+            Number.isFinite(answer.noul) &&
+            answer.noul >= 0 &&
+            answer.noul <= 1
+          ) {
+            score = answer.noul
+            if (score >= threshold) verdict = "supported"
+            else if (score <= 1 - threshold) verdict = "contradicted"
+          }
+          typedPolicyResults.push({
+            policyId: policy.policyId,
+            ruleId: policy.ruleId,
+            verdict,
+            ...(score === undefined ? {} : { score }),
+          })
+          return
+        }
         if (answer?.type !== "noul" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
           unverifiedPolicyOutcomes.push({
             ...base,
@@ -331,6 +406,7 @@ export function createEasyBuyClassifier(
         unverifiedPackedMeals,
         unsupportedPolicyOutcomes,
         unverifiedPolicyOutcomes,
+        typedPolicyResults,
         unaddressedFeedback,
         unverifiedFeedback,
         usage: result.usage,

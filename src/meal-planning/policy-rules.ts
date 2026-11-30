@@ -104,6 +104,11 @@ export function adaptLegacyPolicy(policy: CustomPolicy): CustomPolicy {
   }
 }
 
+/** Stable internal identity for a free-form claim. */
+export function policyClaimKey(policyId: string, ruleId?: string): string {
+  return !ruleId || (policyId === "relevant-variety" && ruleId === "default") ? policyId : `${policyId}/${ruleId}`
+}
+
 /** Apply text replacement semantics against the version used by the save. */
 export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolicy[]): CustomPolicy[] | null {
   const existing = new Map(current.map((policy) => [policy.id, adaptLegacyPolicy(policy)]))

@@ -996,6 +996,230 @@ describe("bounded meal-planning agent session", () => {
     expect(result.terminal?.kind).toBe("propose_plan")
   })
 
+  it.each([
+    ["supported", 0.95, "block", "warn", true, "supported"],
+    ["contradicted", 0.95, "block", "warn", false, "contradicted"],
+    ["contradicted", 0.55, "block", "warn", true, "uncertain"],
+    ["uncertain", 0.99, "warn", "block", false, "uncertain"],
+    ["contradicted", 0.95, "warn", "block", true, "contradicted"],
+  ] as const)("enforces typed clarification %s at %s", async (choice, probability, onFailure, onUncertainty, passes, verdict) => {
+    const candidate = passingCandidate()
+    candidate.policyOutcomes["variety/favourite"] = { outcome: "needs-clarification", rationale: "Need evidence" }
+    const policy = {
+      id: "variety",
+      label: "Variety",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "limit",
+          type: "structured" as const,
+          evaluator: "weekly-dish-limit-v1" as const,
+          parameters: { maxAppearances: 100 },
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+        },
+        {
+          id: "favourite",
+          type: "free-form" as const,
+          instruction: "Only repeat favourites",
+          onFailure,
+          onUncertainty,
+          onTradeOff: "warn" as const,
+        },
+      ],
+    }
+    const questionsSeen: string[][] = []
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        questionsSeen.push(Object.keys(questions))
+        return {
+          id: "id",
+          model: "model",
+          provider: "provider",
+          answers: Object.fromEntries(
+            Object.keys(questions).map((id) => [
+              id,
+              id.startsWith("persistent_policy_")
+                ? { type: "choice" as const, choice, probabilities: { [choice]: probability } }
+                : { type: "noul" as const, noul: 0.99 },
+            ]),
+          ),
+          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const provider = providerWith(
+      evaluateResponse(candidate),
+      ...(passes
+        ? [proposeResponse(proposeInput(candidate))]
+        : [
+            clarifyResponse({
+              message: "Please clarify.",
+              reasonCodes: [
+                verdict === "contradicted"
+                  ? "persistent_policy_outcome_unsubstantiated"
+                  : "persistent_policy_outcome_unverified",
+              ],
+              interaction: { kind: "reply" },
+            }),
+          ]),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
+      easyBuyClassifier: createEasyBuyClassifier(decisions),
+    })
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluation?.role).toBe("tool")
+    if (evaluation?.role !== "tool") throw new Error("missing evaluation")
+    expect(evaluation.output).toMatchObject({
+      ok: true,
+      output: {
+        pass: passes,
+        policyRuleResults: expect.arrayContaining([
+          expect.objectContaining({
+            policyId: "variety",
+            ruleId: "favourite",
+            verdict,
+            disposition: passes && verdict === "supported" ? "none" : passes ? "warn" : "block",
+          }),
+        ]),
+      },
+    })
+    expect(questionsSeen[0].filter((id) => id.startsWith("persistent_policy_"))).toHaveLength(1)
+    if (passes)
+      expect(result.terminal).toMatchObject({ kind: "propose_plan", evaluation: { policySnapshot: [policy] } })
+  })
+
+  it("returns a warning for a verified typed trade-off and snapshots it with the proposal", async () => {
+    const candidate = passingCandidate()
+    candidate.policyOutcomes["custom/free"] = { outcome: "trade-off", rationale: "A compromise" }
+    const policy = {
+      id: "custom",
+      label: "Custom",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "free",
+          type: "free-form" as const,
+          instruction: "Prefer variety",
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+          onTradeOff: "warn" as const,
+        },
+      ],
+    }
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        return {
+          id: "id",
+          model: "model",
+          provider: "provider",
+          answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { type: "noul" as const, noul: 0.99 }])),
+          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const result = await runMealPlanningAgentSession(
+      providerWith(evaluateResponse(candidate), proposeResponse(proposeInput(candidate))),
+      [{ role: "user", text: "plan" }],
+      {
+        context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
+        easyBuyClassifier: createEasyBuyClassifier(decisions),
+      },
+    )
+    expect(result.terminal).toMatchObject({
+      kind: "propose_plan",
+      evaluation: {
+        pass: true,
+        policySnapshot: [policy],
+        policyRuleResults: [
+          {
+            policyId: "custom",
+            ruleId: "free",
+            verdict: "supported",
+            disposition: "warn",
+            claim: { outcome: "trade-off" },
+          },
+        ],
+      },
+    })
+  })
+
+  it("reclassifies a typed rule when only the favourite marker changes", async () => {
+    const candidate = passingCandidate()
+    candidate.policyOutcomes["variety/favourite"] = { outcome: "satisfied", rationale: "Favourite" }
+    const policy = {
+      id: "variety",
+      label: "Variety",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "favourite",
+          type: "free-form" as const,
+          instruction: "Only repeat favourites",
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+          onTradeOff: "warn" as const,
+        },
+      ],
+    }
+    const sessionContext = contextWithCandidateDefinitions(
+      context({ customPolicies: [policy], requestedRepeats: ["paratha"] }),
+      candidate,
+    )
+    const markers: boolean[] = []
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        const question = questions.persistent_policy_0
+        const facts =
+          question?.type === "noul" && typeof question.instructions !== "string" ? question.instructions : {}
+        const favourite = (facts.favouriteMarkers as Record<string, boolean>).paratha
+        markers.push(favourite)
+        return {
+          id: "id",
+          model: "model",
+          provider: "provider",
+          answers: Object.fromEntries(
+            Object.keys(questions).map((id) => [
+              id,
+              { type: "noul" as const, noul: id.startsWith("persistent_policy_") && !favourite ? 0.01 : 0.99 },
+            ]),
+          ),
+          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const responses = [
+      evaluateResponse(candidate),
+      proposeResponse(proposeInput(candidate)),
+      clarifyResponse({
+        message: "Please clarify.",
+        reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+        interaction: { kind: "reply" },
+      }),
+    ]
+    let calls = 0
+    const provider: ToolProviderClient = {
+      async generate() {
+        if (++calls === 2) sessionContext.profile.foodPreferences.favourites = []
+        const response = responses.shift()
+        if (!response) throw new Error("unexpected provider call")
+        return response
+      },
+    }
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
+      context: sessionContext,
+      easyBuyClassifier: createEasyBuyClassifier(decisions),
+    })
+    expect(markers).toEqual([true, false])
+    expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
   it("keeps known ordinary peanuts out of classifier outage failures", async () => {
     const candidate: MealPlanCandidate = {
       ...passingCandidate(),
@@ -1936,6 +2160,44 @@ describe("bounded meal-planning agent session", () => {
         [],
       ),
     ).toThrow("unknown policy")
+  })
+
+  it("accepts individual free-form claims and rejects structured or duplicate claims", () => {
+    const policy = {
+      id: "custom",
+      label: "Custom",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "limit",
+          type: "structured" as const,
+          evaluator: "weekly-dish-limit-v1" as const,
+          parameters: { maxAppearances: 2 },
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+        },
+        {
+          id: "free",
+          type: "free-form" as const,
+          instruction: "Prefer variety",
+          onFailure: "block" as const,
+          onUncertainty: "warn" as const,
+          onTradeOff: "warn" as const,
+        },
+      ],
+    }
+    const wire = mealPlanSelectionCandidateToWire(selectionCandidate(passingCandidate()))
+    const claim = { policyId: "custom", ruleId: "free", outcome: "satisfied" as const, rationale: "ok" }
+    expect(mealPlanSelectionCandidateFromWire({ ...wire, policyOutcomes: [claim] }, [policy]).policyOutcomes).toEqual({
+      "custom/free": { outcome: "satisfied", rationale: "ok" },
+    })
+    expect(() =>
+      mealPlanSelectionCandidateFromWire({ ...wire, policyOutcomes: [{ ...claim, ruleId: "limit" }] }, [policy]),
+    ).toThrow("structured")
+    expect(() => mealPlanSelectionCandidateFromWire({ ...wire, policyOutcomes: [claim, claim] }, [policy])).toThrow(
+      "duplicate",
+    )
   })
 
   it("keeps the planning prompt policy-agnostic (no hardcoded custom-policy ids)", () => {
