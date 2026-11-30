@@ -1,3 +1,4 @@
+import type { MealRetryOutcome } from "./retry-store"
 import type { MealPlanRecord, MealPlanVersionRecord } from "./store"
 import type { CustomPolicy, MealSchedule } from "./types"
 
@@ -11,8 +12,29 @@ or the next one (invoked Thu–Sun). Overrides:
 export const MEAL_AGENT_UNAVAILABLE =
   "The meal-planning agent encountered a technical problem. Please try again shortly."
 export const MEAL_PLANNING_INCOMPLETE = "I couldn't complete the meal plan. Please try again."
-export const MEAL_PLANNING_ATTEMPTS_EXHAUSTED =
-  "I couldn't complete the meal plan within the available attempts. Please try again."
+export const MEAL_PLANNING_ATTEMPTS_EXHAUSTED = "I couldn't complete the meal plan within the available attempts."
+export const MEAL_REVISION_ATTEMPTS_EXHAUSTED =
+  "I couldn't complete the meal plan revision within the available attempts. You can tap Give feedback to try again."
+export const MEAL_RETRY_OFFER = `${MEAL_PLANNING_ATTEMPTS_EXHAUSTED} You can retry the same request.`
+export const MEAL_RETRY_RESUBMIT_NOTICE =
+  "Retry isn't available right now. Run /mealplan with the same request to try again."
+export const MEAL_RETRY_UNAVAILABLE = "I couldn't start the retry right now. You can tap Retry again shortly."
+export const MEAL_RETRY_WEEK_CLOSED = "That planning week has closed. Run /mealplan to request a new plan."
+
+const retryNotices: Record<MealRetryOutcome, string> = {
+  stale: "This Retry button is no longer current. Use the latest message or start a new /mealplan.",
+  used: "This Retry button has already been used.",
+  expired: "This Retry button has expired. Run /mealplan to start a new request.",
+  "week-closed": MEAL_RETRY_WEEK_CLOSED,
+  "timezone-changed": "The planning time zone changed. Run /mealplan to start a new request.",
+  "invalid-schedule": "The saved meal schedule needs attention. Review it in /mealsettings, then run /mealplan.",
+  "start-failed": "I couldn't start the retry. Run /mealplan to start a new request.",
+}
+
+/** Returns the user-facing outcome for a settled or stale Retry action. */
+export function mealRetryNotice(outcome: MealRetryOutcome): string {
+  return retryNotices[outcome]
+}
 export const MEAL_STALE_PLAN =
   "This plan was already updated — tap [Give feedback] on the newest plan message to try again."
 export const MEAL_PLANNING_CANCELED = "No reply received — run /mealplan to try again."

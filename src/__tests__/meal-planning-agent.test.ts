@@ -264,6 +264,15 @@ function proposeResponse(input: unknown) {
   return { toolCalls: [call("propose", "propose_plan", input)], usage: { inputTokens: 0, outputTokens: 0 } }
 }
 
+function proposePatchResponse(patch: unknown) {
+  return {
+    toolCalls: [
+      call("propose", "propose_plan", { candidate: mealPlanSelectionPatchToWire(patch as MealPlanSelectionCandidate) }),
+    ],
+    usage: { inputTokens: 0, outputTokens: 0 },
+  }
+}
+
 function clarifyResponse(input: unknown) {
   return { toolCalls: [call("clarify", "needs_clarification", input)], usage: { inputTokens: 0, outputTokens: 0 } }
 }
@@ -2263,7 +2272,216 @@ describe("bounded meal-planning agent session", () => {
     ]) {
       expect(MEAL_PLANNING_AGENT_PROMPT, `${id} must not be hardcoded`).not.toContain(id)
     }
-    expect(MEAL_PLANNING_AGENT_PROMPT).toContain("Plans default to healthy, nutritious meals")
+    expect(MEAL_PLANNING_AGENT_PROMPT).toContain("do not apply a general health preference")
+  })
+
+  it("accepts a catalog-approved sweet weekday snack in a revision without rechecking stale Friday rationale", async () => {
+    const policies = [
+      {
+        id: "snack-policy",
+        label: "Snack policy",
+        scope: "persistent" as const,
+        value: "School snacks should usually be dry, quick to pack, and not cooked that morning.",
+      },
+      {
+        id: "nutrition-target-fruit",
+        label: "Nutrition target",
+        scope: "persistent" as const,
+        value: "Pack fruit in exactly three snacks each week.",
+      },
+      {
+        id: "nutrition-target-nuts",
+        label: "Nutrition target",
+        scope: "persistent" as const,
+        value: "Include nuts or dry fruits regularly.",
+      },
+      {
+        id: "school-rule",
+        label: "School rule",
+        scope: "persistent" as const,
+        value: "Avoid biscuits, chips, and junk food in packed meals.",
+      },
+      {
+        id: "cheat-day",
+        label: "Friday cheat day",
+        scope: "persistent" as const,
+        value:
+          "The household may plan one special treat on Friday (e.g., a sweeter breakfast, a richer dish, or a dessert). The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+      },
+    ]
+    const base = passingCandidate()
+    base.policyOutcomes = Object.fromEntries(
+      policies.map((policy) => [
+        policy.id,
+        {
+          outcome: "satisfied" as const,
+          rationale:
+            policy.id === "cheat-day"
+              ? "Friday's treat remains optional. The rest of the week stayed healthy and nutritious."
+              : "The configured policy is satisfied.",
+        },
+      ]),
+    )
+    const feedback = [
+      { id: "tg-sweet-snack", text: "Add a banana to Monday's snack", scope: { day: "Mon", slot: "snack1" } },
+    ]
+    const ctx = contextWithCandidateDefinitions(
+      context({
+        request: { kind: "revision", text: feedback[0].text },
+        feedbackItems: feedback,
+        recentPlan: base.grid,
+        feedbackReferencePlan: base.grid,
+        customPolicies: policies,
+        weeklyInventory: { items: [{ name: "banana", status: "available" }], notes: [] },
+      }),
+      base,
+    )
+    ctx.profile.mealDefinitions = FIXTURE_DEFINITIONS
+    const bananaReference = mealSessionReferences(ctx).byId.get("fixture_banana_snack1")
+    if (!bananaReference) throw new Error("missing catalog-approved banana snack reference")
+    const patch = { grid: { Mon: { snack1: { mealDefinitionId: bananaReference } } } }
+    let capturedQuestions: Record<string, { type: string; instructions: unknown; criteria: unknown }> = {}
+    let capturedPolicyEvidence: Record<string, { policyId: string }> = {}
+    const decisions: DecisionsClient = {
+      async decide({ questions, state }) {
+        capturedQuestions = questions as typeof capturedQuestions
+        capturedPolicyEvidence = (state as { policyEvidence?: typeof capturedPolicyEvidence }).policyEvidence ?? {}
+        return {
+          id: "gen",
+          model: "openai/gpt-6-luna-decisions",
+          provider: "OpenAI",
+          answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { type: "noul" as const, noul: 0.99 }])),
+          usage: { inputTokens: 8, outputTokens: 2, costUsd: 0.003 },
+        }
+      },
+    }
+    const provider = providerWith(
+      evaluatePatchResponse(patch),
+      proposePatchResponse(patch),
+      clarifyResponse({
+        message: "Please revise the plan.",
+        reasonCodes: ["unaddressed_feedback"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: feedback[0].text }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(decisions),
+    })
+
+    expect(result.terminal).toMatchObject({ kind: "propose_plan", evaluation: { pass: true } })
+    if (result.terminal?.kind === "propose_plan") {
+      expect(result.terminal.candidate.grid.Mon.snack1.dish).toBe("banana")
+      expect(result.terminal.candidate.policyOutcomes["cheat-day"]?.rationale).toBe(
+        "Friday's treat remains optional. The rest of the week stayed healthy and nutritious.",
+      )
+    }
+    for (const policyId of [
+      "snack-policy",
+      "nutrition-target-fruit",
+      "nutrition-target-nuts",
+      "school-rule",
+      "cheat-day",
+    ])
+      expect(
+        Object.entries(capturedPolicyEvidence).some(
+          ([id, evidence]) => evidence.policyId === policyId && capturedQuestions[id]?.type === "noul",
+        ),
+      ).toBe(true)
+    const fridayEntry = Object.entries(capturedPolicyEvidence).find(([, evidence]) => evidence.policyId === "cheat-day")
+    if (!fridayEntry) throw new Error("missing Friday policy evidence")
+    const [fridayId, fridayEvidence] = fridayEntry
+    expect(fridayEvidence).toMatchObject({
+      rationale: "Friday's treat remains optional. The rest of the week stayed healthy and nutritious.",
+      policy: policies.find((policy) => policy.id === "cheat-day")?.value,
+    })
+    const fridayCheck = capturedQuestions[fridayId]
+    expect(fridayCheck?.instructions).toContain("Ignore rationale claims unrelated to the current policy")
+    expect(fridayCheck?.criteria).toMatchObject({
+      false: expect.stringContaining("Do not reject for unrelated or stale rationale claims"),
+    })
+  })
+
+  it.each([
+    "hard exclusion",
+    "dry/quick policy",
+  ] as const)("still blocks a violating revision proposal (%s)", async (violation) => {
+    const policies = [
+      {
+        id: "snack-policy",
+        label: "Snack policy",
+        scope: "persistent" as const,
+        value: "School snacks should usually be dry, quick to pack, and not cooked that morning.",
+      },
+      {
+        id: "cheat-day",
+        label: "Friday cheat day",
+        scope: "persistent" as const,
+        value: "The household may plan one special treat on Friday.",
+      },
+    ]
+    const base = passingCandidate()
+    base.policyOutcomes = Object.fromEntries(
+      policies.map((policy) => [policy.id, { outcome: "satisfied" as const, rationale: "The policy is satisfied." }]),
+    )
+    const feedback = [
+      { id: "tg-banana", text: "Add a banana to Monday's snack", scope: { day: "Mon", slot: "snack1" } },
+    ]
+    const profile = {
+      ...context().profile,
+      ...(violation === "hard exclusion"
+        ? { dietaryExclusions: ["banana"] }
+        : {
+            mealDefinitions: FIXTURE_DEFINITIONS.map((meal) =>
+              meal.id === "fixture_banana_snack1" ? fixtureDefinition("banana", "snack1", ["banana"], 5) : meal,
+            ),
+          }),
+    }
+    const baseContext = context({
+      request: { kind: "revision", text: feedback[0].text },
+      feedbackItems: feedback,
+      recentPlan: base.grid,
+      feedbackReferencePlan: base.grid,
+      customPolicies: policies,
+      profile,
+      weeklyInventory: { items: [{ name: "banana", status: "available" }], notes: [] },
+    })
+    const ctx = {
+      ...baseContext,
+      schedule: {
+        ...baseContext.schedule,
+        slots: baseContext.schedule.slots.map((slot) => (slot.id === "snack1" ? { ...slot, maxCookMinutes: 5 } : slot)),
+      },
+    }
+    const bananaReference = mealSessionReferences(ctx).byId.get("fixture_banana_snack1")
+    if (!bananaReference) throw new Error("missing catalog-approved banana snack reference")
+    const patch = { grid: { Mon: { snack1: { mealDefinitionId: bananaReference } } } }
+    const decisions = violation === "dry/quick policy" ? policyDecisions(0.01, "Mon snack1") : policyDecisions(0.99)
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluatePatchResponse(patch),
+        proposePatchResponse(patch),
+        clarifyResponse({
+          message: "Please revise the snack choice.",
+          reasonCodes: [
+            violation === "hard exclusion" ? "hard_exclusion" : "persistent_policy_outcome_unsubstantiated",
+          ],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: feedback[0].text }],
+      {
+        context: ctx,
+        revisionBaseCandidate: base,
+        easyBuyClassifier: createEasyBuyClassifier(decisions),
+      },
+    )
+    const rejected = result.toolExecutions.some(
+      (execution) => execution.tool === "propose_plan" && execution.outcome === "failed",
+    )
+    expect(rejected).toBe(true)
+    expect(result.terminal).toMatchObject({ kind: "needs_clarification" })
   })
 
   it("uses the authoritative context inventory rather than a terminal echo", async () => {

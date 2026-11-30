@@ -369,12 +369,19 @@ export function createEasyBuyClassifier(
         }
         questions[questionId] = {
           type: "noul",
-          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Does the evidence support the recorded claim for this policy? For satisfied, check that the plan meets the policy. For trade-off, check that the plan and rationale accurately describe a real compromise. Respect qualifiers such as usually and stated exceptions. When comparing a repeated snack, match the same weekday and slot. Use an intermediate probability when facts are missing, the policy is ambiguous, or the rationale is the only support.`,
-          criteria: {
-            true: "The hydrated plan and any applicable clarification support the recorded outcome and rationale for this persistent policy.",
-            false:
-              "The hydrated plan or an applicable clarification contains evidence that contradicts the recorded outcome or rationale under this policy.",
-          },
+          instructions: `Use policyEvidence.${questionId} from the shared state. ${POLICY_CLARIFICATION_GUIDANCE} Does the evidence support the recorded claim for this policy? Assess only the requirements in the current policy text. Ignore rationale claims unrelated to the current policy. Respect qualifiers such as usually and stated exceptions. When comparing a repeated snack, match the same weekday and slot. Use an intermediate probability when facts are missing, the policy is ambiguous, or the rationale is the only support.`,
+          criteria:
+            policy.outcome === "satisfied"
+              ? {
+                  true: "The plan meets the current policy and its policy-specific rationale is supported by the supplied evidence.",
+                  false:
+                    "The supplied evidence shows a violation of the current policy or contradicts its policy-specific rationale. Do not reject for unrelated or stale rationale claims.",
+                }
+              : {
+                  true: "The plan shows a real compromise against this policy and the rationale accurately describes it using the supplied evidence. A trade-off need not fully satisfy the policy.",
+                  false:
+                    "No actual shortfall or compromise against this policy is shown despite sufficient evidence to judge it, or the supplied evidence contradicts the policy-specific rationale. Do not reject a truthful trade-off merely because the plan does not fully satisfy the policy.",
+                },
         }
         const options = policyEvidenceOptions(policy, index)
         questions[`persistent_policy_evidence_${index}`] = {
