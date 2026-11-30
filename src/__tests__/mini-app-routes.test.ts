@@ -579,6 +579,45 @@ describe("Mini App HTTP boundary", () => {
       expect(final.customPolicies).toEqual([changed, { ...created, value: "New reference" }])
       expect((await put(final.configurationVersion, [{ ...changed, value: "  " }])).status).toBe(400)
       expect((await read()).customPolicies).toEqual(final.customPolicies)
+
+      const clean = { id: "clean", label: "Clean", scope: "persistent", value: "Existing reference", rules: [limit] }
+      expect((await put(final.configurationVersion, [clean])).status).toBe(200)
+      const cleanSaved = await read()
+      expect((await put(cleanSaved.configurationVersion, [{ ...clean, value: "  Existing reference  " }])).status).toBe(
+        200,
+      )
+      const paddedSaved = await read()
+      expect(paddedSaved.customPolicies).toEqual([clean])
+      const editedLimit = { ...limit, parameters: { maxAppearances: 4 } }
+      expect(
+        (
+          await put(paddedSaved.configurationVersion, [
+            { ...clean, value: "  Existing reference  ", rules: [editedLimit] },
+          ])
+        ).status,
+      ).toBe(200)
+      const editedSaved = await read()
+      expect(editedSaved.customPolicies).toEqual([{ ...clean, rules: [editedLimit] }])
+      expect(
+        (await put(editedSaved.configurationVersion, [{ ...clean, value: "  New wording  ", rules: [editedLimit] }]))
+          .status,
+      ).toBe(200)
+      expect((await read()).customPolicies).toEqual([
+        {
+          ...clean,
+          value: "New wording",
+          rules: [
+            {
+              id: "default",
+              type: "free-form",
+              instruction: "New wording",
+              onFailure: "block",
+              onUncertainty: "block",
+              onTradeOff: "warn",
+            },
+          ],
+        },
+      ])
     } finally {
       vi.useRealTimers()
     }

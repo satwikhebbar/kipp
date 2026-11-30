@@ -117,7 +117,7 @@ export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolic
     const previous = existing.get(policy.id)
     if (!previous) {
       result.push({ ...policy, value: policy.value.trim() })
-    } else if (policy.value !== previous.value) {
+    } else if (policy.value.trim() !== previous.value.trim()) {
       if (policy.rules !== undefined) {
         const requestedRules = z.array(policyRuleSchema).safeParse(policy.rules)
         const previousRules = z.array(policyRuleSchema).safeParse(previous.rules)
@@ -133,6 +133,7 @@ export function mergePolicyEdits(current: CustomPolicy[], requested: CustomPolic
     } else {
       result.push({
         ...policy,
+        value: previous.value,
         ...(policy.rules === undefined && previous.rules !== undefined ? { rules: previous.rules } : {}),
       })
     }
