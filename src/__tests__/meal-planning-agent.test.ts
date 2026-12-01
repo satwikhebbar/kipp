@@ -1666,6 +1666,58 @@ describe("bounded meal-planning agent session", () => {
     ])
   })
 
+  it("retains a valid policy contradiction while retrying only a failed policy", async () => {
+    const candidate = passingCandidate()
+    const policies = [
+      { id: "first", label: "First", scope: "persistent" as const, value: "Avoid morning cooking." },
+      { id: "second", label: "Second", scope: "persistent" as const, value: "Keep meals simple." },
+    ]
+    for (const policy of policies) candidate.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "Done." }
+    const sessionContext = contextWithCandidateDefinitions(context({ customPolicies: policies }), candidate)
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.01, "morning cooking")
+      delete answers.persistent_policy_1
+      return {
+        id: "mixed",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        clarifyResponse({
+          message: "Please clarify.",
+          reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    const retryQuestions = decide.mock.calls[1][0].questions
+    expect(Object.keys(retryQuestions).filter((key) => key.startsWith("persistent_policy_"))).toEqual([
+      "persistent_policy_0",
+      "persistent_policy_evidence_0",
+    ])
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[1]).toMatchObject({
+      output: {
+        output: {
+          failures: [{ code: "persistent_policy_outcome_unsubstantiated", detail: expect.stringContaining("First") }],
+        },
+      },
+    })
+  })
+
   it("skips policy verification when a deterministic hard exclusion fails", async () => {
     const candidate = passingCandidate()
     candidate.policyOutcomes.snacks = { outcome: "satisfied", rationale: "Snacks are dry." }
