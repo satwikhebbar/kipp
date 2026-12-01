@@ -407,8 +407,44 @@ export const mealPlanEvaluationSchema = z
       )
       .optional(),
     policySnapshot: z.array(z.unknown()).optional(),
+    comparison: z
+      .union([
+        z.object({ status: z.literal("unavailable") }).strict(),
+        z
+          .object({
+            changedCells: z.number(),
+            changedPolicies: z.number(),
+            cells: z.array(
+              z
+                .object({
+                  day: z.string(),
+                  slot: z.string(),
+                  change: z.string(),
+                  before: z.string().optional(),
+                  after: z.string().optional(),
+                  fields: z.array(z.string()).optional(),
+                })
+                .strict(),
+            ),
+            policies: z.array(
+              z
+                .object({
+                  policyId: z.string(),
+                  change: z.string(),
+                  before: z.string().optional(),
+                  after: z.string().optional(),
+                })
+                .strict(),
+            ),
+            truncated: z.boolean(),
+          })
+          .strict(),
+      ])
+      .optional(),
   })
   .strict()
+
+export type MealPlanComparison = z.infer<typeof mealPlanEvaluationSchema>["comparison"]
 
 export const inventoryItemSchema = z
   .object({
@@ -528,6 +564,7 @@ export function createEvaluateMealPlanTool(
   revisionBase?: MealPlanCandidate,
   applyClassification?: (selection: MealPlanSelectionEvaluation) => Promise<MealPlanSelectionEvaluation>,
   resolveReferences?: <T extends MealPlanSelectionCandidate | MealPlanSelectionPatch>(candidate: T) => T,
+  compare?: (selection: MealPlanSelectionEvaluation) => MealPlanComparison,
 ): ToolDefinition {
   const isRevision = revisionBase !== undefined
   const policyIds = context.customPolicies
@@ -548,7 +585,9 @@ export function createEvaluateMealPlanTool(
       const selection = revisionBase
         ? evaluateMealPlanSelectionPatch(resolvedCandidate as MealPlanSelectionPatch, revisionBase, context)
         : evaluateMealPlanSelection(resolvedCandidate as MealPlanSelectionCandidate, context)
-      return (applyClassification ? await applyClassification(selection) : selection).evaluation
+      const result = applyClassification ? await applyClassification(selection) : selection
+      const comparison = compare?.(result)
+      return comparison ? { ...result.evaluation, comparison } : result.evaluation
     },
   }
 }
