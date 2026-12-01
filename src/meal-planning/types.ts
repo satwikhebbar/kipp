@@ -17,6 +17,7 @@ export const FAILURE_CODES = [
   "missing_policy_outcome",
   "persistent_policy_outcome_unsubstantiated",
   "persistent_policy_outcome_unverified",
+  "persistent_policy_verifier_error",
   "unscoped_cell_changed",
   "unaddressed_feedback",
   "feedback_unverified",
@@ -329,6 +330,8 @@ export interface MealPlanSelectionPatch {
 
 export interface MealPlanHydrationResult {
   candidate?: MealPlanCandidate
+  /** Packing facts from exact selections hydrated in this operation, keyed by transient cell identity. */
+  packedFoodByCell: ReadonlyMap<MealCell, NonNullable<MealDefinition["packedFood"]>>
   /** Transient day-and-slot keys (separated by a NUL) approved by the selected established definition. */
   catalogApprovedPackedCells: ReadonlySet<string>
   provisionalMealDefinitions: MealDefinition[]

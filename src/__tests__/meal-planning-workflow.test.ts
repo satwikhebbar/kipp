@@ -30,6 +30,7 @@ import type {
 } from "../meal-planning/types"
 import { resolvePlanningWeek } from "../meal-planning/week"
 import type { MealPlanningWorkflowParams } from "../meal-planning/workflow"
+import type { DecisionAnswer, DecisionsClient } from "../providers/openrouter-decisions"
 import { createClockedD1TestDb, d1Count, d1Scalar } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 import { workflowTimeoutError } from "./fixtures/workflow-timeout"
@@ -320,7 +321,14 @@ function jsonResponse(body: unknown) {
   } as unknown as Response
 }
 
-function stubNetwork(deepseekResponses: unknown[], decisionsCost: number | null = 0.002) {
+function stubNetwork(
+  deepseekResponses: unknown[],
+  decisionsCost: number | null = 0.002,
+  answerDecisions?: (
+    request: Parameters<DecisionsClient["decide"]>[0],
+    answers: Record<string, DecisionAnswer>,
+  ) => void,
+) {
   const telegramMessages: Array<{ chatId: string; text: string; replyMarkup?: unknown }> = []
   const deepseekBodies: Array<{
     messages: Array<{
@@ -345,9 +353,16 @@ function stubNetwork(deepseekResponses: unknown[], decisionsCost: number | null 
       return jsonResponse({ ok: true, result: { message_id: messageId++ } })
     }
     if (urlStr.includes("openrouter.ai/api/alpha/decisions")) {
-      const body = JSON.parse(init?.body as string)
+      const body = JSON.parse(init?.body as string) as Parameters<DecisionsClient["decide"]>[0]
+      const answers: Record<string, DecisionAnswer> = Object.fromEntries(
+        Object.entries(body.questions).map(([id, question]) => [
+          id,
+          question.type === "choice" ? { type: "choice", choice: "no_specific_evidence" } : { type: "noul", noul: 1 },
+        ]),
+      )
+      answerDecisions?.(body, answers)
       return jsonResponse({
-        answers: Object.fromEntries(Object.keys(body.questions).map((id) => [id, { type: "noul", noul: 1 }])),
+        answers,
         usage: { input_tokens: 10, output_tokens: 2, ...(decisionsCost === null ? {} : { cost: decisionsCost }) },
       })
     }
@@ -3504,6 +3519,117 @@ describe("runAgentCenteredMealPlanningWorkflow", () => {
     expect(deepseekBodies[0]?.messages.some((message) => message.role === "user" && message.content === "yes")).toBe(
       false,
     )
+  })
+
+  it.each([
+    ["Monday's first snack takes one minute to pack.", "supported"],
+    ["Monday's first snack takes 25 minutes to pack.", "contradicted"],
+    ["We need more spoons for dinner.", "uncertain"],
+  ])("rechecks an initial-plan policy after the parent replies: %s", async (reply, verdict) => {
+    vi.useFakeTimers()
+    const invokedAtMs = Date.parse("2026-09-09T03:30:00.000Z")
+    vi.setSystemTime(invokedAtMs)
+    stubUuidSequence()
+    const { d1 } = createClockedD1TestDb()
+    const { namespace } = fakeRouter()
+    const week = resolvePlanningWeek(invokedAtMs, TZ)
+    const step = createFakeStep(
+      [{ interactionId: "uuid-1", source: "telegram-reply", text: reply }],
+      Date.parse(week.weekEnd),
+    )
+    const candidate = seedCandidate()
+    candidate.policyOutcomes["snack-policy"].rationale = "Monday's first snack takes at most five minutes to pack."
+    const question = "How long does Monday's first snack take to pack?"
+    const evaluate = deepseekResponse([{ name: "evaluate_meal_plan", input: candidate }])
+    const clarify = deepseekResponse([
+      {
+        name: "needs_clarification",
+        input: {
+          message: question,
+          reasonCodes: ["persistent_policy_outcome_unverified"],
+          interaction: { kind: "reply" },
+        },
+      },
+    ])
+    const observations: Array<{ clarificationExchanges: unknown[]; planCells: unknown[] }> = []
+    const checkEvidence = vi.fn(
+      (request: Parameters<DecisionsClient["decide"]>[0], answers: Record<string, DecisionAnswer>) => {
+        const { state, questions } = request
+        if (typeof state !== "object" || !("policyEvidence" in state)) throw new Error("Missing policy evidence")
+        const evidence = Object.entries(
+          state.policyEvidence as Record<
+            string,
+            {
+              policyId: string
+              clarificationExchanges: Array<{ question: string; answer: string }>
+              planCells: unknown[]
+            }
+          >,
+        ).find(([, policy]) => policy.policyId === "snack-policy")
+        if (!evidence) throw new Error("Missing snack policy")
+        const [id, policy] = evidence
+        observations.push(policy)
+        expect(questions[id].instructions).toContain("clearly apply to this policy")
+        const evidenceId = id.replace("persistent_policy_", "persistent_policy_evidence_")
+        const choices = questions[evidenceId]
+        if (choices?.type !== "choice") throw new Error("Missing snack policy choices")
+        expect(choices.instructions).toContain("still missing after considering applicable clarifications")
+        const hasReply = policy.clarificationExchanges.some(
+          (exchange) => exchange.question === question && exchange.answer === reply,
+        )
+        const clarification = Object.entries(choices.criteria).find(
+          ([, detail]) => detail === "Accepted parent clarification 1.",
+        )
+        expect(Boolean(clarification)).toBe(hasReply)
+        if (hasReply && verdict === "supported") return
+        if (hasReply && verdict === "contradicted") {
+          expect(choices.instructions).toContain("only if it directly contradicts")
+          if (!clarification) throw new Error("Missing parent clarification choice")
+          answers[id] = { type: "noul", noul: 0.01 }
+          answers[evidenceId] = { type: "choice", choice: clarification[0] }
+          return
+        }
+        const gap = Object.entries(choices.criteria).find(([, detail]) =>
+          String(detail).includes("how long Mon snack1 takes to pack"),
+        )
+        if (!gap) throw new Error("Missing packing-time gap")
+        answers[id] = { type: "noul", noul: 0.55 }
+        answers[evidenceId] = { type: "choice", choice: gap[0] }
+      },
+    )
+    const { telegramMessages, deepseekBodies } = stubNetwork(
+      [
+        evaluate,
+        clarify,
+        evaluate,
+        verdict === "uncertain"
+          ? clarify
+          : deepseekResponse([{ name: "propose_plan", input: proposeInput(candidate) }]),
+      ],
+      0.002,
+      checkEvidence,
+    )
+
+    await runAgentCenteredMealPlanningWorkflow(makeEnv(namespace, d1), mealEvent(invokedAtMs), step as never)
+
+    expect(checkEvidence).toHaveBeenCalledTimes(2)
+    const [first, second] = observations
+    expect(first?.clarificationExchanges).toEqual([])
+    expect(second?.clarificationExchanges).toEqual([{ question, answer: reply }])
+    expect(second?.planCells).toEqual(first?.planCells)
+    expect(telegramMessages.filter(({ text }) => text === question)).toHaveLength(verdict === "uncertain" ? 2 : 1)
+    if (verdict === "contradicted") {
+      const toolResult = deepseekBodies[3]?.messages.at(-1)
+      expect(toolResult).toMatchObject({ role: "tool", tool_call_id: "evaluate_meal_plan" })
+      const { output } = JSON.parse(toolResult?.content ?? "{}") as { output: MealPlanEvaluation }
+      const failure = output.failures.find(({ code }) => code === "persistent_policy_outcome_unsubstantiated")
+      expect(failure?.detail).toContain("contradicted by accepted parent clarification 1")
+      expect(failure?.detail).toContain("snack-policy")
+      expect(failure).not.toHaveProperty("day")
+      expect(failure).not.toHaveProperty("slot")
+    }
+    const activePlan = await createMealPlanningStore(d1).activePlan(CHAT)
+    expect(Boolean(activePlan)).toBe(verdict === "supported")
   })
 })
 

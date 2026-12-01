@@ -107,8 +107,7 @@ function isProvisional(selection: MealSelection): selection is Extract<MealSelec
 
 /**
  * Converts the compact LLM selection contract to the durable MealCell contract.
- * This is intentionally separate from evaluation so no generated metadata reaches
- * the evaluator, persistence, rendering, or recipe-video enrichment layers.
+ * Packing facts for exact selections travel separately from the durable cells.
  */
 export function hydrateMealPlan(
   selectionCandidate: MealPlanSelectionCandidate,
@@ -127,6 +126,7 @@ export function hydrateMealPlan(
   const generatedNames = new Set<string>()
   const catalogApprovedPackedCells = new Set<string>()
   const grid: Record<string, Record<string, MealCell>> = {}
+  const packedFoodByCell = new Map<MealCell, NonNullable<MealDefinition["packedFood"]>>()
   const availableIngredientNames = [
     ...context.weeklyInventory.items.filter((item) => item.status !== "unavailable").map((item) => item.name),
     ...context.profile.pantryBaseline,
@@ -295,6 +295,11 @@ export function hydrateMealPlan(
         return ingredient
       })
 
+      const matchesDefinitionIngredients =
+        resolvedIngredients.length === definition.requiredIngredients.length &&
+        definition.requiredIngredients.every(
+          (ingredient, index) => normalizeIngredient(ingredient) === normalizeIngredient(resolvedIngredients[index]),
+        )
       const slot = effectiveMealSlot(context, day, slotId)
       const fitsSlot = mealDefinitionFitsSlot(definition, context, day, slotId)
       if (!fitsSlot) {
@@ -313,14 +318,7 @@ export function hydrateMealPlan(
             slot: slotId,
             detail: `${definition.name} is not suitable for this packed slot`,
           })
-        } else if (
-          fitsSlot &&
-          isKnown(selection) &&
-          resolvedIngredients.length === definition.requiredIngredients.length &&
-          definition.requiredIngredients.every(
-            (ingredient, index) => normalizeIngredient(ingredient) === normalizeIngredient(resolvedIngredients[index]),
-          )
-        ) {
+        } else if (fitsSlot && isKnown(selection) && matchesDefinitionIngredients) {
           catalogApprovedPackedCells.add(position)
         }
       }
@@ -328,13 +326,16 @@ export function hydrateMealPlan(
       const priorNightPrep =
         definition.priorNightPrep === "required" ||
         (definition.priorNightPrep === "optional" && selectionUsesPrep(selection))
-      cells[slotId] = {
+      const cell: MealCell = {
         dish: definition.name,
         vegetarian: true,
         items: resolvedIngredients,
         cookMinutes: definition.typicalCookMinutes,
         priorNightPrep,
       }
+      cells[slotId] = cell
+      if (definition.status === "established" && definition.packedFood && matchesDefinitionIngredients)
+        packedFoodByCell.set(cell, definition.packedFood)
     }
   }
 
@@ -345,6 +346,7 @@ export function hydrateMealPlan(
         : undefined,
     catalogApprovedPackedCells: failures.length === 0 ? catalogApprovedPackedCells : new Set(),
     provisionalMealDefinitions: [...inherited, ...generated],
+    packedFoodByCell,
     failures,
   }
 }

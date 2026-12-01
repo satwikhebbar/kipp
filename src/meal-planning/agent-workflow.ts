@@ -17,7 +17,7 @@ import { createOpenRouterDecisionsClient } from "../providers/openrouter-decisio
 import { logRuntime } from "../runtime/logging"
 import { stripNullProperties } from "../runtime/tool-runner"
 import { computeCoverageSet, projectEligibleGrid } from "./coverage"
-import { createEasyBuyClassifier } from "./easy-buy-classifier"
+import { createEasyBuyClassifier, type PolicyVerificationDiagnostic } from "./easy-buy-classifier"
 import { applicablePlanFeedback, isConcretePlanFeedback } from "./evaluation"
 import { effectiveMealSlot, HALF_DAY_SNACK_MAX_COOK_MINUTES, isHalfDay } from "./half-day"
 import { normalizeIngredient } from "./ingredient-normalization"
@@ -915,6 +915,8 @@ async function runPlanningSession(
           revisionBaseCandidate: options.revisionBaseCandidate,
           allowWeekContextUpdate: options.allowWeekContextUpdate,
           easyBuyClassifier,
+          onPolicyVerification: (batch, policyOrdinal, diagnostic) =>
+            logPolicyVerification(env, event.instanceId, batch, policyOrdinal, diagnostic, options.occurrence, turn),
           onProviderTurnStart: (turn, messages) => logAgentTurnStart(env, event.instanceId, turn, messages),
           onProviderTurn: (turn, messages, durationMs) =>
             logAgentTurn(env, event.instanceId, turn, messages, durationMs),
@@ -1926,6 +1928,31 @@ export function serializeTranscript(messages: readonly ToolConversationMessage[]
         output: message.output,
       }
     return { role: message.role, text: message.text.slice(0, TRANSCRIPT_TEXT_MAX_CHARACTERS) }
+  })
+}
+
+/** Records a policy verification attempt without including household or provider payloads. */
+export function logPolicyVerification(
+  env: Pick<Env, "LOG_LEVEL">,
+  workflow: string,
+  batch: number,
+  policyOrdinal: number,
+  { verdict, reason, score, choiceConfidence }: PolicyVerificationDiagnostic,
+  occurrence: string,
+  turn: number,
+): void {
+  logRuntime(env, {
+    workflow,
+    event: "meal-planning-policy-verification",
+    outcome: verdict === "verifier-error" ? "failed" : "succeeded",
+    details: { verdict, reason, occurrence },
+    metrics: {
+      batch,
+      turn,
+      policyOrdinal,
+      ...(score !== undefined ? { score } : {}),
+      ...(choiceConfidence !== undefined ? { choiceConfidence } : {}),
+    },
   })
 }
 

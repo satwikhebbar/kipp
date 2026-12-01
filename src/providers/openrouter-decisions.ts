@@ -153,18 +153,34 @@ export function createOpenRouterDecisionsClient(
         throw new ToolProviderHttpError("OpenRouter", response.status, providerMessage)
       }
       let data: OpenRouterDecisionsResponse
+      let answers: Record<string, DecisionAnswer>
       try {
-        data = (await response.json()) as OpenRouterDecisionsResponse
+        const body: unknown = await response.json()
+        if (!isRecord(body))
+          throw new ToolProviderProtocolError("OpenRouter Decisions returned an invalid response body")
+        data = body
+        answers = parseAnswers(data.answers, questions, questionIds)
       } catch (error) {
+        const normalized = normalizeTimeout(error, signal, timeoutMs)
+        const failure =
+          normalized instanceof SyntaxError
+            ? new ToolProviderProtocolError("OpenRouter Decisions returned invalid JSON")
+            : normalized
         options.onRequestEvent?.({
           phase: "failed",
           durationMs: Date.now() - startedAt,
           status: response.status,
-          failureCategory: signal?.aborted ? "timeout" : error instanceof Error ? error.name : "response-parse-error",
+          failureCategory:
+            failure instanceof ToolProviderTimeoutError
+              ? "timeout"
+              : failure instanceof ToolProviderProtocolError
+                ? "protocol-error"
+                : failure instanceof Error
+                  ? failure.name
+                  : "response-parse-error",
         })
-        throw normalizeTimeout(error, signal, timeoutMs)
+        throw failure
       }
-      const answers = parseAnswers(data.answers, questions, questionIds)
       options.onRequestEvent?.({
         phase: "parsed",
         durationMs: Date.now() - startedAt,

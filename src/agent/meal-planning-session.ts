@@ -1,13 +1,16 @@
 import type {
+  ClarificationExchange,
   EasyBuyClassification,
   EasyBuyClassifier,
   FeedbackCheck,
   PackedMealCheck,
   PersistentPolicyCheck,
+  PolicyVerificationDiagnostic,
 } from "../meal-planning/easy-buy-classifier"
 import { findProhibitedEasyBuys, isKnownOrdinaryEasyBuy } from "../meal-planning/easy-buys"
 import {
   cellsEqual,
+  countsTowardMorningCooking,
   evaluateMealPlan,
   evaluateMealPlanSelection,
   evaluateMealPlanSelectionPatch,
@@ -24,6 +27,7 @@ import type {
   MealPlanCandidate,
   MealPlanContext,
   MealPlanEvaluation,
+  MealPlanFailure,
   MealPlanSelectionCandidate,
   MealPlanSelectionEvaluation,
   MealPlanSelectionPatch,
@@ -32,6 +36,7 @@ import type {
   WeeklyInventory,
 } from "../meal-planning/types"
 import type { ToolConversationMessage, ToolProviderClient } from "../providers"
+import { ToolProviderProtocolError } from "../providers/llm"
 import type { DecisionUsage } from "../providers/openrouter-decisions"
 import { type AgentSessionResult, persistableAgentMessages } from "../runtime/agent-session"
 import { runTools } from "../runtime/tool-runner"
@@ -81,6 +86,7 @@ policyOutcomes is an array of { policyId, outcome, rationale }; outcome is exact
 easyBuys is the short list of ordinary ingredients you are adding this week: staples, all-season vegetables and fruits, and everyday items from a neighborhood grocery. It is not the week's whole shopping list. Plain peanuts and roasted peanuts are allowed easy buys. Never add other long-shelf or specialty items (for example dry fruits, other nuts, seeds, jaggery, or paneer) to easyBuys; if the plan needs one, it must already be on hand. Do not place a dish name in easyBuys. Unless an inventory entry says otherwise, treat a listed fresh fruit or vegetable as sufficient for one planned meal; do not repeat it in easyBuys just because you use it. Pantry-baseline items are ordinarily stocked staples and may support normal reuse. When a request lists ingredients, ensure they are represented in inventory, pantry baseline, or easyBuys. Respect any configured dish-repeat limits and favorite-only repeat rules from the persistent policies; otherwise keep dishes distinct. A new week's plan should differ from the previous week's cooked mains while a fruit, dry fruit, or dry snack may repeat in a snack slot as a last resort. For an initial plan, the server reconciles easyBuys from the hydrated plan and the week's inventory/pantry before persisting; name your ordinary additions, but do not assume your list is authoritative.
 After a failed evaluation, address its latest specific failures. Preserve unaffected meals, ingredient choices, preparation decisions, and policy outcomes. Change additional cells only when interdependent constraints require it. Check the comparison for unintended changes. For revisions, keep all intended changes in the patch against the active plan. Re-evaluate the complete candidate and all constraints after every repair. If a policy verdict is uncertain, use available evidence or ask for clarification.
 Validate the candidate with evaluate_meal_plan, revise objective failures, self-check the free-form policies, then finish with exactly one terminal action. Call propose_plan only when the evaluation passes and every submitted feedback is represented by a feedbackItems entry or an outcome rationale. Include a short justification in propose_plan explaining the plan in plain language. Call needs_clarification when a targeted question is required to plan confidently; include every failure code from the latest evaluation when there is one. Before evaluation, use an empty reasonCodes list unless the clarification is caused directly by a known hard constraint; then include its applicable failure code, such as hard_exclusion. Keep the message concise, in plain language. Never expose opaque ids, credentials, or internal tokens in the message.
+For persistent policy failures, use the cited fact to repair a contradicted claim or the plan. If the verdict is uncertain, supply the missing evidence if you have it or ask a focused question when it is needed. Do not report an uncertain claim as a violation or guess the affected cell. A verifier error means the check was unavailable. Re-evaluating the same evidence reuses each valid verdict, including uncertainty, and retries only policy checks that had verifier errors.
 
 ## Examples
 Known selection example with direct availability (only if M1 is relevant): { "mealDefinitionId": "M1", "ingredientChoices": ["spinach"], "usesPriorNightPrep": true }.
@@ -100,6 +106,8 @@ export interface MealPlanningAgentSessionOptions {
   easyBuyClassifier?: EasyBuyClassifier
   /** Dev-only diagnostic: observes one Decisions call's returned usage and cost. */
   onDecisionUsage?: (usage: DecisionUsage) => void
+  /** Observes one policy verdict per classifier attempt, with metadata only. */
+  onPolicyVerification?: (batch: number, policyOrdinal: number, diagnostic: PolicyVerificationDiagnostic) => void
   /** Development-only diagnostics for provider turns. */
   onProviderTurnStart?: (turn: number, messages: readonly ToolConversationMessage[]) => void
   onProviderTurn?: (turn: number, messages: readonly ToolConversationMessage[], durationMs: number) => void
@@ -152,10 +160,12 @@ export async function runMealPlanningAgentSession(
   const isRevisionPatch = options.context.request.kind === "revision" && options.revisionBaseCandidate !== undefined
   const canUpdateWeekContext = options.context.request.kind === "revision" && options.allowWeekContextUpdate !== false
   let decisionUsage = ZERO_DECISION_USAGE
+  let classificationBatch = 0
   // A candidate is classified once during evaluate_meal_plan and again during
   // propose_plan; key by all hydrated plan and authoritative feedback evidence
   // so the second pass reuses the verdict only when every relevant fact matches.
   const classificationCache = new Map<string, EasyBuyClassification>()
+  const policyCache = new Map<string, EasyBuyClassification["policyOutcomes"][number]>()
   // Runs one batched semantic classification against easy buys, packed meals,
   // persistent policies, and scoped feedback. Deterministic evaluation remains
   // pure; semantic failures are added at this asynchronous session boundary.
@@ -168,7 +178,7 @@ export async function runMealPlanningAgentSession(
     // plan that already fails them is blocked regardless.
     if (!classifier || !selection.candidate || !selection.evaluation.pass) return selection
     const packedMeals = packedMealChecks(selection, context)
-    const persistentPolicies = persistentPolicyChecks(selection, context)
+    const persistentPolicies = persistentPolicyChecks(selection, context, clarificationExchanges)
     const feedbackChecks = authoritativeFeedbackChecks(selection, context, clarificationExchanges)
     if (
       selection.candidate.easyBuys.length === 0 &&
@@ -181,65 +191,152 @@ export async function runMealPlanningAgentSession(
     // so the cache cannot reuse a verdict after the comparison baseline changes.
     const key = JSON.stringify({ candidate: selection.candidate, packedMeals, persistentPolicies, feedbackChecks })
     let classification = classificationCache.get(key)
-    if (!classification) {
+    const pendingPolicies = persistentPolicies.filter((policy) => !policyCache.has(JSON.stringify(policy)))
+    const unavailable = classification?.unavailable
+    if (
+      !classification ||
+      pendingPolicies.length > 0 ||
+      (unavailable &&
+        (unavailable.easyBuys.length > 0 ||
+          unavailable.packedMeals.length > 0 ||
+          unavailable.feedbackChecks.length > 0))
+    ) {
+      const cachedClassification = classification
+      const attemptedEasyBuys = cachedClassification ? (unavailable?.easyBuys ?? []) : selection.candidate.easyBuys
+      const attemptedPackedMeals = cachedClassification ? (unavailable?.packedMeals ?? []) : packedMeals
+      const attemptedFeedback = cachedClassification ? (unavailable?.feedbackChecks ?? []) : feedbackChecks
+      classificationBatch += 1
       let requestSucceeded = false
       try {
         classification = await classifier.classify(
-          selection.candidate.easyBuys,
-          packedMeals,
-          persistentPolicies,
-          feedbackChecks,
+          attemptedEasyBuys,
+          attemptedPackedMeals,
+          pendingPolicies,
+          attemptedFeedback,
         )
-        classificationCache.set(key, classification)
         requestSucceeded = true
-      } catch {
-        const deterministic = new Set(findProhibitedEasyBuys(selection.candidate.easyBuys))
+      } catch (error) {
+        const protocolError = error instanceof ToolProviderProtocolError
+        const deterministic = new Set(findProhibitedEasyBuys(attemptedEasyBuys))
         classification = {
-          nonOrdinaryEasyBuys: selection.candidate.easyBuys
+          nonOrdinaryEasyBuys: attemptedEasyBuys
             .filter((item) => !deterministic.has(item) && !isKnownOrdinaryEasyBuy(item))
             .map((item) => ({
               item,
               detail: `easy buy "${item}" could not be verified because the semantic classifier request failed`,
             })),
           unsuitablePackedMeals: [],
-          unverifiedPackedMeals: packedMeals.map((meal) => ({
+          unverifiedPackedMeals: attemptedPackedMeals.map((meal) => ({
             day: meal.day,
             slot: meal.slot,
             dish: meal.dish,
             detail: `packed meal "${meal.dish}" could not be verified because the semantic classifier request failed`,
           })),
-          unsupportedPolicyOutcomes: [],
-          unverifiedPolicyOutcomes: persistentPolicies.map((policy) => ({
+          policyOutcomes: pendingPolicies.map((policy) => ({
             policyId: policy.policyId,
             label: policy.label,
-            detail: `outcome "${policy.outcome}" for persistent policy "${policy.label}" could not be verified because the semantic classifier request failed`,
+            verdict: "verifier-error",
+            reason: protocolError ? "protocol-error" : "request-failure",
+            detail: `outcome "${policy.outcome}" for persistent policy "${policy.label}" could not be verified because ${protocolError ? "the verifier returned no usable verdict" : "the verifier was unavailable"}`,
           })),
           unaddressedFeedback: [],
-          unverifiedFeedback: feedbackChecks.map((feedback) => ({
+          unverifiedFeedback: attemptedFeedback.map((feedback) => ({
             feedbackId: feedback.feedbackId,
             detail: `authoritative feedback "${feedback.feedbackId}" could not be verified because the semantic classifier request failed`,
           })),
           usage: ZERO_DECISION_USAGE,
+          unavailable: {
+            easyBuys: [...attemptedEasyBuys],
+            packedMeals: [...attemptedPackedMeals],
+            feedbackChecks: [...attemptedFeedback],
+          },
         }
       }
       decisionUsage = addDecisionUsage(decisionUsage, classification.usage)
       if (requestSucceeded) options.onDecisionUsage?.(classification.usage)
+      classification.policyOutcomes.forEach(({ verdict, reason, score, choiceConfidence }, index) => {
+        options.onPolicyVerification?.(classificationBatch, index + 1, { verdict, reason, score, choiceConfidence })
+      })
+      classification.policyOutcomes.forEach((outcome, index) => {
+        if (outcome.verdict !== "verifier-error") policyCache.set(JSON.stringify(pendingPolicies[index]), outcome)
+      })
+      const attemptedOutcomes = classification.policyOutcomes
+      const attempt = classification
+      const batch = cachedClassification ?? classification
+      const isRetriedMeal = (meal: { day: string; slot: string; dish: string }) =>
+        attemptedPackedMeals.some((item) => item.day === meal.day && item.slot === meal.slot && item.dish === meal.dish)
+      const isRetriedFeedback = (feedback: { feedbackId: string }) =>
+        attemptedFeedback.some((item) => item.feedbackId === feedback.feedbackId)
+      classification = {
+        ...batch,
+        ...(cachedClassification
+          ? {
+              nonOrdinaryEasyBuys: [
+                ...batch.nonOrdinaryEasyBuys.filter((item) => !attemptedEasyBuys.includes(item.item)),
+                ...attempt.nonOrdinaryEasyBuys,
+              ],
+              unsuitablePackedMeals: [
+                ...batch.unsuitablePackedMeals.filter((item) => !isRetriedMeal(item)),
+                ...attempt.unsuitablePackedMeals,
+              ],
+              unverifiedPackedMeals: [
+                ...batch.unverifiedPackedMeals.filter((item) => !isRetriedMeal(item)),
+                ...attempt.unverifiedPackedMeals,
+              ],
+              unaddressedFeedback: [
+                ...batch.unaddressedFeedback.filter((item) => !isRetriedFeedback(item)),
+                ...attempt.unaddressedFeedback,
+              ],
+              unverifiedFeedback: [
+                ...batch.unverifiedFeedback.filter((item) => !isRetriedFeedback(item)),
+                ...attempt.unverifiedFeedback,
+              ],
+              unavailable: attempt.unavailable,
+            }
+          : {}),
+        policyOutcomes: persistentPolicies.map((policy) => {
+          const policyKey = JSON.stringify(policy)
+          return policyCache.get(policyKey) ?? attemptedOutcomes[pendingPolicies.indexOf(policy)]
+        }),
+      }
+      if (cachedClassification || requestSucceeded) classificationCache.set(key, classification)
+    }
+    // Another batch may have obtained a valid verdict since this batch was cached.
+    const batchOutcomes = classification.policyOutcomes
+    classification = {
+      ...classification,
+      policyOutcomes: persistentPolicies.map(
+        (policy, index) => policyCache.get(JSON.stringify(policy)) ?? batchOutcomes[index],
+      ),
     }
     const {
       nonOrdinaryEasyBuys,
       unsuitablePackedMeals,
       unverifiedPackedMeals,
-      unsupportedPolicyOutcomes,
-      unverifiedPolicyOutcomes,
+      policyOutcomes,
       unaddressedFeedback,
       unverifiedFeedback,
     } = classification
+    const policyFailures = policyOutcomes.flatMap<MealPlanFailure>((policy) => {
+      if (policy.verdict === "supported") return []
+      const codes = {
+        contradicted: "persistent_policy_outcome_unsubstantiated",
+        uncertain: "persistent_policy_outcome_unverified",
+        "verifier-error": "persistent_policy_verifier_error",
+      } as const
+      return [
+        {
+          code: codes[policy.verdict],
+          ...(policy.day !== undefined ? { day: policy.day, slot: policy.slot } : {}),
+          detail: `${policy.detail} (policy id: ${policy.policyId})`,
+        },
+      ]
+    })
     if (
       nonOrdinaryEasyBuys.length === 0 &&
       unsuitablePackedMeals.length === 0 &&
       unverifiedPackedMeals.length === 0 &&
-      unsupportedPolicyOutcomes.length === 0 &&
-      unverifiedPolicyOutcomes.length === 0 &&
+      policyFailures.length === 0 &&
       unaddressedFeedback.length === 0 &&
       unverifiedFeedback.length === 0
     )
@@ -257,14 +354,7 @@ export async function runMealPlanningAgentSession(
         slot: meal.slot,
         detail: meal.detail,
       })),
-      ...unsupportedPolicyOutcomes.map((policy) => ({
-        code: "persistent_policy_outcome_unsubstantiated" as const,
-        detail: `${policy.detail} (policy id: ${policy.policyId})`,
-      })),
-      ...unverifiedPolicyOutcomes.map((policy) => ({
-        code: "persistent_policy_outcome_unverified" as const,
-        detail: `${policy.detail} (policy id: ${policy.policyId})`,
-      })),
+      ...policyFailures,
       ...unaddressedFeedback.map((feedback) => ({
         code: "unaddressed_feedback" as const,
         detail: feedback.detail,
@@ -493,6 +583,7 @@ function packedMealChecks(selection: MealPlanSelectionEvaluation, context: MealP
 function persistentPolicyChecks(
   selection: MealPlanSelectionEvaluation,
   context: MealPlanContext,
+  clarificationExchanges: readonly ClarificationExchange[],
 ): PersistentPolicyCheck[] {
   if (!selection.candidate) return []
   const candidate = selection.candidate
@@ -507,7 +598,16 @@ function persistentPolicyChecks(
         priorNightPrep: cell.priorNightPrep,
       })),
     )
-  const currentWeekPlanCells = planCells(candidate.grid)
+  const morningSlots = new Set(context.schedule.slots.filter(countsTowardMorningCooking).map((slot) => slot.id))
+  const currentWeekPlanCells = planCells(candidate.grid).map((cell) => {
+    const packedFood = selection.packedFoodByCell.get(candidate.grid[cell.day][cell.slot])
+    return {
+      ...cell,
+      morningCookingSlot: morningSlots.has(cell.slot),
+      packedSlot: effectiveMealSlot(context, cell.day, cell.slot)?.packed === true,
+      ...(packedFood ? { packedFood } : {}),
+    }
+  })
   const priorWeekPlanCells = planCells(context.priorWeekPlan)
   return context.customPolicies.flatMap((policy) => {
     if (policy.scope !== "persistent") return []
@@ -520,6 +620,7 @@ function persistentPolicyChecks(
         value: policy.value,
         outcome: outcome.outcome,
         rationale: outcome.rationale,
+        clarificationExchanges,
         easyBuys: candidate.easyBuys,
         weeklyInventory: context.weeklyInventory,
         planCells: currentWeekPlanCells,
@@ -530,11 +631,9 @@ function persistentPolicyChecks(
 }
 
 /** Collects only answered, accepted clarification calls from the persisted session transcript. */
-function acceptedClarificationExchanges(
-  messages: readonly ToolConversationMessage[],
-): { question: string; answer: string }[] {
+function acceptedClarificationExchanges(messages: readonly ToolConversationMessage[]): ClarificationExchange[] {
   const calls = new Map<string, string>()
-  const exchanges: { question: string; answer: string }[] = []
+  const exchanges: ClarificationExchange[] = []
   let acceptedQuestion: string | undefined
   for (const message of messages) {
     if (message.role === "assistant" && "toolCalls" in message) {
@@ -559,7 +658,7 @@ function acceptedClarificationExchanges(
 function authoritativeFeedbackChecks(
   selection: MealPlanSelectionEvaluation,
   context: MealPlanContext,
-  clarificationExchanges: readonly { question: string; answer: string }[],
+  clarificationExchanges: readonly ClarificationExchange[],
 ): FeedbackCheck[] {
   const candidate = selection.candidate
   const beforePlan = context.feedbackReferencePlan ?? context.recentPlan
