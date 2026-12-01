@@ -958,6 +958,7 @@ describe("Mini App HTTP boundary", () => {
         customPolicies: [
           typed,
           { id: "legacy", label: "Legacy", scope: "persistent", value: "Avoid red dye" },
+          { id: "legacy-free", label: "Legacy free", scope: "persistent", value: "Avoid blue dye" },
         ] as Policy[],
       }
       const submissions: Array<{ expectedVersion: number; customPolicies: Policy[] }> = []
@@ -1036,6 +1037,7 @@ describe("Mini App HTTP boundary", () => {
             ],
           },
           state.customPolicies[1],
+          state.customPolicies[2],
         ],
       }
       const freeInput = app?.querySelector('[data-rule="instruction"]') as unknown as {
@@ -1058,6 +1060,7 @@ describe("Mini App HTTP boundary", () => {
         customPolicies: [
           { ...state.customPolicies[0], rules: [state.customPolicies[0].rules?.[0]] },
           state.customPolicies[1],
+          state.customPolicies[2],
         ],
       }
       click('button[data-action="reload"]')
@@ -1104,6 +1107,26 @@ describe("Mini App HTTP boundary", () => {
         { type: "structured" },
       ])
       expect(state.customPolicies[1].value).toBe("Avoid red dye")
+      expect(state.customPolicies[1].rules).toMatchObject([
+        { type: "free-form", instruction: "Avoid artificial dye" },
+        { type: "structured" },
+      ])
+      const legacyFreeRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][2]
+      ;(legacyFreeRow?.querySelector('[data-policy="value"]') as unknown as { value: string }).value =
+        "Avoid synthetic dye"
+      legacyFreeRow
+        ?.querySelector('button[data-action="add-free-rule"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      submit()
+      await settle()
+      expect(state.customPolicies[2]).toMatchObject({
+        value: "Avoid blue dye",
+        rules: [{ type: "free-form", instruction: "Avoid synthetic dye" }],
+      })
+      expect(submissions.at(-1)?.customPolicies[2]).toMatchObject({
+        value: "Avoid blue dye",
+        rules: [{ type: "free-form", instruction: "Avoid synthetic dye" }],
+      })
       const singleRuleRow = [...(app?.querySelectorAll(".settings-policy") ?? [])][0]
       expect(
         (singleRuleRow?.querySelector('button[data-action="remove-rule"]') as unknown as { disabled: boolean } | null)
