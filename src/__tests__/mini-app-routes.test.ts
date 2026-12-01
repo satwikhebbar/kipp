@@ -973,7 +973,10 @@ describe("Mini App HTTP boundary", () => {
         fetch: fetchMock,
         localStorage: { getItem: () => null },
       }
-      for (const match of MINI_APP_SHELL.matchAll(/<script>([\s\S]*?)<\/script>/g)) runInNewContext(match[1], context)
+      Object.defineProperty(window, "confirm", { value: vi.fn(() => true), configurable: true })
+      for (const match of MINI_APP_SHELL.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+        runInNewContext(match[1].replace("load()})();", "window.testLoadSettings=loadSettings;load()})();"), context)
+      }
       const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
       await settle()
       const app = window.document.getElementById("app")
@@ -1162,6 +1165,66 @@ describe("Mini App HTTP boundary", () => {
       await settle()
       expect(state.customPolicies[0].rules).toEqual([corrected])
       expect(state.customPolicies[1].rules).toMatchObject([{ type: "free-form", instruction: "Keep it simple" }])
+
+      state = {
+        ...state,
+        customPolicies: [
+          { ...typed, rules: [unknown] },
+          { ...typed, id: "second", rules: [missing] },
+        ],
+      }
+      click('button[data-action="reload"]')
+      await settle()
+      let invalidEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{
+        value: string
+      }>
+      invalidEditors[0].value = "["
+      invalidEditors[1].value = "{"
+      submit()
+      expect(app?.textContent).toContain("Correct the invalid rule JSON")
+      vi.mocked(window.confirm).mockReturnValueOnce(false)
+      click('button[data-action="replace-policy-rules"]')
+      expect((app?.querySelector('[data-rule="raw"]') as unknown as { value: string } | null)?.value).toBe("[")
+      click('button[data-action="replace-policy-rules"]')
+      invalidEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{ value: string }>
+      expect(invalidEditors).toHaveLength(1)
+      expect(invalidEditors[0].value).toBe("{")
+      submit()
+      expect(app?.textContent).toContain("Correct the invalid rule JSON")
+      click('button[data-action="reload"]')
+      await settle()
+      invalidEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{ value: string }>
+      invalidEditors[0].value = "["
+      invalidEditors[1].value = "{"
+      app
+        ?.querySelectorAll(".settings-policy")[0]
+        ?.querySelector('button[data-action="remove-policy"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      invalidEditors = [...(app?.querySelectorAll('[data-rule="raw"]') ?? [])] as unknown as Array<{ value: string }>
+      expect(invalidEditors).toHaveLength(1)
+      expect(invalidEditors[0].value).toBe("{")
+      submit()
+      expect(app?.textContent).toContain("Correct the invalid rule JSON")
+      click('button[data-action="replace-policy-rules"]')
+      expect(app?.querySelector('[data-rule="raw"]')).toBeNull()
+      submit()
+      await settle()
+      expect(state.customPolicies).toHaveLength(1)
+      expect(state.customPolicies[0].rules).toBeUndefined()
+
+      state = { ...state, customPolicies: [{ ...typed, rules: [unknown] }] }
+      click('button[data-action="reload"]')
+      await settle()
+      ;(app?.querySelector('[data-rule="raw"]') as unknown as { value: string }).value = "["
+      submit()
+      expect(app?.textContent).toContain("Correct the invalid rule JSON")
+      state = { ...state, customPolicies: [typed] }
+      await (window as unknown as { testLoadSettings: () => Promise<void> }).testLoadSettings()
+      expect(app?.querySelector('[data-rule="maxAppearances"]')).not.toBeNull()
+      const beforeFreshSave = submissions.length
+      submit()
+      await settle()
+      expect(submissions).toHaveLength(beforeFreshSave + 1)
     } finally {
       for (const [key, descriptor] of Object.entries(descriptors)) {
         if (descriptor) Object.defineProperty(globalThis, key, descriptor)
