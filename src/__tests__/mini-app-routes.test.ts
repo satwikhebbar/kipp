@@ -601,7 +601,10 @@ describe("Mini App HTTP boundary", () => {
     expect(shell.headers.get("content-type")).toBe("text/html; charset=utf-8")
     const html = await shell.text()
     expect(html).toContain("Change plan")
-    expect(html).toContain("Household settings")
+    expect(html).toContain('setAttribute("aria-label","Household settings")')
+    expect(html).toContain('el("div","head-top")')
+    expect(html).toContain('el("button","settings-open")')
+    expect(html).toContain('aria-hidden="true"')
     expect(html).toContain("https://telegram.org/js/telegram-web-app.js")
     expect(html).toContain("Feedback ready")
     expect(html).toContain("Your next meal plan is still being generated.")
@@ -2008,13 +2011,14 @@ describe("Mini App HTTP boundary", () => {
     const card = window.document.createElement("section")
     card.className = "card"
     card.innerHTML =
-      '<header class="head"><div class="head-main"><h1 class="title">Week of Sep 28</h1><div class="head-action"><button class="plan-change">Change plan</button></div></div></header>'
+      '<header class="head"><div class="head-top"><div class="eyebrow">Kipp · School meal plan</div><button class="settings-open" type="button" aria-label="Household settings"></button></div><div class="head-main"><h1 class="title">Week of Sep 28</h1><div class="head-action"><button class="plan-change">Change plan</button></div></div></header>'
     app.replaceChildren(card)
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(app.querySelector(".title")?.textContent).toBe("Week of Sep 28")
     expect(app.querySelector(".week-select")).toBeNull()
     expect(app.querySelector(".notice")).toBeNull()
+    expect(app.querySelector(".head-top .settings-open")?.getAttribute("aria-label")).toBe("Household settings")
   })
 
   it("renders the correct date and half-day badge for a sparse Sunday custom schedule", async () => {
@@ -2173,6 +2177,11 @@ describe("Mini App HTTP boundary", () => {
     expect(app?.querySelector(".notice")).toBeNull()
     expect(app?.querySelector(".read-only-indicator")).toBeNull()
     expect(app?.querySelector(".plan-change")?.hidden).toBe(false)
+    const planChange = app?.querySelector(".plan-change") as unknown as { click: () => void } | null
+    planChange?.click()
+    expect(app?.querySelector(".sheet h2")?.textContent).toBe("Feedback for the whole plan")
+    const cancelFeedback = app?.querySelector(".sheet .actions button") as unknown as { click: () => void } | null
+    cancelFeedback?.click()
     const selectedWeek = () => {
       const select = app?.querySelector(".week-select") as unknown as {
         value: string
