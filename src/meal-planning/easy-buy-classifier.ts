@@ -27,6 +27,8 @@ export interface EasyBuyClassification {
   unaddressedFeedback: FeedbackClassification[]
   unverifiedFeedback: FeedbackClassification[]
   usage: DecisionUsage
+  /** Checks without a usable primary answer, eligible for retry. */
+  unavailable?: { easyBuys: string[]; packedMeals: PackedMealCheck[]; feedbackChecks: FeedbackCheck[] }
 }
 
 /** Meal and slot facts sent to the semantic packed-food suitability check. */
@@ -433,12 +435,18 @@ export function createEasyBuyClassifier(
           : CLASSIFICATION_POLICY,
         questions,
       })
+      const unavailable: NonNullable<EasyBuyClassification["unavailable"]> = {
+        easyBuys: [],
+        packedMeals: [],
+        feedbackChecks: [],
+      }
       const nonOrdinaryEasyBuys: NonOrdinaryEasyBuy[] = []
       candidates.forEach((item, index) => {
         const answer = result.answers[`easy_buy_${index}`]
         // A missing or non-`noul` answer never judged the item; treat it as
         // uncertain so an unverified easy buy can never persist.
-        if (answer?.type !== "noul") {
+        if (answer?.type !== "noul" || !isProbability(answer.noul)) {
+          unavailable.easyBuys.push(item)
           nonOrdinaryEasyBuys.push({
             item,
             detail: `easy buy "${item}" could not be confirmed as an ordinary grocery item`,
@@ -463,6 +471,7 @@ export function createEasyBuyClassifier(
         const base = { day: meal.day, slot: meal.slot, dish: meal.dish }
         const answer = result.answers[`packed_meal_${index}`]
         if (answer?.type !== "noul" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
+          unavailable.packedMeals.push(meal)
           unverifiedPackedMeals.push({
             ...base,
             detail: `packed meal "${meal.dish}" could not be verified as suitable for ${meal.slot}`,
@@ -493,6 +502,7 @@ export function createEasyBuyClassifier(
       feedbackChecks.forEach((check, index) => {
         const answer = result.answers[`feedback_${index}`]
         if (answer?.type !== "noul" || !Number.isFinite(answer.noul) || answer.noul < 0 || answer.noul > 1) {
+          unavailable.feedbackChecks.push(check)
           unverifiedFeedback.push({
             feedbackId: check.feedbackId,
             detail: `authoritative feedback "${check.feedbackId}" could not be verified against its scoped before-and-after plan evidence`,
@@ -516,6 +526,7 @@ export function createEasyBuyClassifier(
         policyOutcomes,
         unaddressedFeedback,
         unverifiedFeedback,
+        unavailable,
         usage: result.usage,
       }
     },

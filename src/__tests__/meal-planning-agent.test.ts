@@ -1718,6 +1718,66 @@ describe("bounded meal-planning agent session", () => {
     })
   })
 
+  it("retries unanswered packing and policy checks without rechecking a valid policy", async () => {
+    const { ctx, candidate, toast } = toastPackingFixture()
+    ctx.provisionalMealDefinitions = [{ ...toast, id: "saved-toast", status: "provisional" }]
+    const policies = ["first", "second"].map((id) => ({
+      id,
+      label: id,
+      scope: "persistent" as const,
+      value: "Keep meals simple.",
+    }))
+    ctx.customPolicies = policies
+    candidate.policyOutcomes = Object.fromEntries(
+      policies.map(({ id }) => [id, { outcome: "satisfied", rationale: "Done." }]),
+    )
+    candidate.grid.Mon.snack1 = { provisionalMealId: "P1" }
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.99)
+      delete answers.packed_meal_0
+      delete answers.persistent_policy_1
+      return {
+        id: "partial",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateSelectionResponse(candidate),
+        evaluateSelectionResponse(candidate),
+        proposeResponse({ candidate: mealPlanSelectionCandidateToWire(candidate) }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: ctx, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(Object.keys(decide.mock.calls[1][0].questions)).toEqual([
+      "packed_meal_0",
+      "persistent_policy_0",
+      "persistent_policy_evidence_0",
+    ])
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[0]).toMatchObject({
+      output: {
+        output: {
+          pass: false,
+          failures: expect.arrayContaining([
+            { code: "packed_slot_unverified", detail: expect.any(String), day: "Mon", slot: "snack1" },
+          ]),
+        },
+      },
+    })
+    expect(evaluations[1]).toMatchObject({ output: { output: { pass: true } } })
+    expect(result.terminal?.kind).toBe("propose_plan")
+  })
+
   it("skips policy verification when a deterministic hard exclusion fails", async () => {
     const candidate = passingCandidate()
     candidate.policyOutcomes.snacks = { outcome: "satisfied", rationale: "Snacks are dry." }
@@ -2484,6 +2544,58 @@ describe("bounded meal-planning agent session", () => {
     } else if (result.terminal?.kind === "propose_plan") {
       expect(result.terminal.candidate.easyBuys).toEqual([finalEasyBuy])
     }
+  })
+
+  it("retries unavailable easy-buy and scoped feedback answers while retaining a valid policy", async () => {
+    const candidate = passingCandidate()
+    candidate.grid.Wed["home-lunch"] = cell("poha", ["rice", "spinach"], "home-lunch")
+    candidate.easyBuys = ["spinach"]
+    candidate.policyOutcomes.simple = { outcome: "satisfied", rationale: "Done." }
+    const feedback = { id: "shopping", text: "Keep spinach on the list", scope: { day: "Wed", slot: "home-lunch" } }
+    const base = passingCandidate()
+    const ctx = contextWithCandidateDefinitions(
+      context({
+        request: { kind: "revision", text: feedback.text },
+        feedbackItems: [feedback],
+        recentPlan: base.grid,
+        feedbackReferencePlan: base.grid,
+        feedbackReferenceEasyBuys: ["spinach"],
+        customPolicies: [{ id: "simple", label: "Simple", scope: "persistent", value: "Keep meals simple." }],
+        profile: { ...context().profile, pantryBaseline: ["wheat flour", "rice"] },
+      }),
+      candidate,
+    )
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.99)
+      answers.easy_buy_0 = { type: "noul", noul: Number.NaN }
+      delete answers.feedback_0
+      return {
+        id: "partial",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        clarifyResponse({ message: "Clarify", reasonCodes: ["unaddressed_feedback"], interaction: { kind: "reply" } }),
+      ),
+      [{ role: "user", text: feedback.text }],
+      { context: ctx, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(Object.keys(decide.mock.calls[1][0].questions)).toEqual(["easy_buy_0", "feedback_0"])
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[0]).toMatchObject({ output: { output: { pass: false } } })
+    expect(evaluations[1]).toMatchObject({ output: { output: { pass: true } } })
+    expect(result.terminal?.kind).toBe("needs_clarification")
   })
 
   it("rejects propose_plan when a submitted feedback item alters the authoritative item", async () => {

@@ -192,11 +192,19 @@ export async function runMealPlanningAgentSession(
     const key = JSON.stringify({ candidate: selection.candidate, packedMeals, persistentPolicies, feedbackChecks })
     let classification = classificationCache.get(key)
     const pendingPolicies = persistentPolicies.filter((policy) => !policyCache.has(JSON.stringify(policy)))
-    if (!classification || pendingPolicies.length > 0) {
+    const unavailable = classification?.unavailable
+    if (
+      !classification ||
+      pendingPolicies.length > 0 ||
+      (unavailable &&
+        (unavailable.easyBuys.length > 0 ||
+          unavailable.packedMeals.length > 0 ||
+          unavailable.feedbackChecks.length > 0))
+    ) {
       const cachedClassification = classification
-      const attemptedEasyBuys = cachedClassification ? [] : selection.candidate.easyBuys
-      const attemptedPackedMeals = cachedClassification ? [] : packedMeals
-      const attemptedFeedback = cachedClassification ? [] : feedbackChecks
+      const attemptedEasyBuys = cachedClassification ? (unavailable?.easyBuys ?? []) : selection.candidate.easyBuys
+      const attemptedPackedMeals = cachedClassification ? (unavailable?.packedMeals ?? []) : packedMeals
+      const attemptedFeedback = cachedClassification ? (unavailable?.feedbackChecks ?? []) : feedbackChecks
       classificationBatch += 1
       let requestSucceeded = false
       try {
@@ -237,6 +245,11 @@ export async function runMealPlanningAgentSession(
             detail: `authoritative feedback "${feedback.feedbackId}" could not be verified because the semantic classifier request failed`,
           })),
           usage: ZERO_DECISION_USAGE,
+          unavailable: {
+            easyBuys: [...attemptedEasyBuys],
+            packedMeals: [...attemptedPackedMeals],
+            feedbackChecks: [...attemptedFeedback],
+          },
         }
       }
       decisionUsage = addDecisionUsage(decisionUsage, classification.usage)
@@ -248,10 +261,39 @@ export async function runMealPlanningAgentSession(
         if (outcome.verdict !== "verifier-error") policyCache.set(JSON.stringify(pendingPolicies[index]), outcome)
       })
       const attemptedOutcomes = classification.policyOutcomes
-      if (requestSucceeded && !cachedClassification) classificationCache.set(key, classification)
+      const attempt = classification
       const batch = cachedClassification ?? classification
+      const isRetriedMeal = (meal: { day: string; slot: string; dish: string }) =>
+        attemptedPackedMeals.some((item) => item.day === meal.day && item.slot === meal.slot && item.dish === meal.dish)
+      const isRetriedFeedback = (feedback: { feedbackId: string }) =>
+        attemptedFeedback.some((item) => item.feedbackId === feedback.feedbackId)
       classification = {
         ...batch,
+        ...(cachedClassification
+          ? {
+              nonOrdinaryEasyBuys: [
+                ...batch.nonOrdinaryEasyBuys.filter((item) => !attemptedEasyBuys.includes(item.item)),
+                ...attempt.nonOrdinaryEasyBuys,
+              ],
+              unsuitablePackedMeals: [
+                ...batch.unsuitablePackedMeals.filter((item) => !isRetriedMeal(item)),
+                ...attempt.unsuitablePackedMeals,
+              ],
+              unverifiedPackedMeals: [
+                ...batch.unverifiedPackedMeals.filter((item) => !isRetriedMeal(item)),
+                ...attempt.unverifiedPackedMeals,
+              ],
+              unaddressedFeedback: [
+                ...batch.unaddressedFeedback.filter((item) => !isRetriedFeedback(item)),
+                ...attempt.unaddressedFeedback,
+              ],
+              unverifiedFeedback: [
+                ...batch.unverifiedFeedback.filter((item) => !isRetriedFeedback(item)),
+                ...attempt.unverifiedFeedback,
+              ],
+              unavailable: attempt.unavailable,
+            }
+          : {}),
         policyOutcomes: persistentPolicies.map((policy) => {
           const policyKey = JSON.stringify(policy)
           return policyCache.get(policyKey) ?? attemptedOutcomes[pendingPolicies.indexOf(policy)]
