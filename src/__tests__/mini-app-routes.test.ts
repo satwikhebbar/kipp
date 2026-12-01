@@ -2119,6 +2119,23 @@ describe("Mini App HTTP boundary", () => {
       { planId: "plan-current", lifecycle: "current", weekStart: "2026-09-27T18:30:00.000Z" },
       { planId: "plan-old", lifecycle: "historical", weekStart: "2026-09-20T18:30:00.000Z" },
     ]
+    const profile = JSON.parse(JSON.stringify(SEED_PROFILE)) as MealProfile
+    const schedule = JSON.parse(JSON.stringify(SEED_SCHEDULE)) as MealSchedule
+    const settings = {
+      configurationVersion: 1,
+      profile,
+      customPolicies: [],
+      schedule,
+      location: null,
+      eligibleEstablishedMeals: Object.fromEntries(
+        schedule.slots.map((slot) => [
+          slot.id,
+          (profile.mealDefinitions ?? [])
+            .filter((definition) => definition.status === "established" && definition.suitableSlots.includes(slot.id))
+            .map((definition) => definition.id),
+        ]),
+      ),
+    }
     const calls: string[] = []
     let planRequestCount = 0
     const delayedInitialPlan = { release: undefined as (() => void) | undefined }
@@ -2129,6 +2146,7 @@ describe("Mini App HTTP boundary", () => {
       calls.push(path)
       if (path === "/mini-app/api/session")
         return new Response(JSON.stringify({ token: "session-token" }), { status: 201 })
+      if (path === "/mini-app/api/profile") return new Response(JSON.stringify(settings))
       const selected = new URL(path, location.origin).searchParams.get("planId")
       const historical = selected === "plan-old"
       if (!historical && planRequestCount++ === 0) {
@@ -2221,6 +2239,17 @@ describe("Mini App HTTP boundary", () => {
     expect(app?.querySelector(".read-only-indicator")?.getAttribute("aria-label")).toBe("Read-only plan")
     expect(app?.querySelector(".plan-change")?.hidden).toBe(true)
     expect(app?.querySelector(".meal button")?.hidden).toBe(true)
+    const settingsButton = app?.querySelector(".settings-open") as unknown as { click: () => void } | null
+    settingsButton?.click()
+    await settle()
+    expect(app?.querySelector(".settings-form")).not.toBeNull()
+    const settingsBack = app?.querySelector(".settings-card .head button") as unknown as { click: () => void } | null
+    settingsBack?.click()
+    await settle()
+    expect(location.search).toBe("?planId=plan-old")
+    expect(selectedWeek()).toBe("Sep 21")
+    expect(app?.querySelector(".read-only-indicator")?.getAttribute("aria-label")).toBe("Read-only plan")
+    expect(calls).toContain("/mini-app/api/plan?planId=plan-old")
 
     choose("plan-current")
     await settle()
