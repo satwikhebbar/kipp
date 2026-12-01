@@ -601,7 +601,10 @@ describe("Mini App HTTP boundary", () => {
     expect(shell.headers.get("content-type")).toBe("text/html; charset=utf-8")
     const html = await shell.text()
     expect(html).toContain("Change plan")
-    expect(html).toContain("Household settings")
+    expect(html).toContain('setAttribute("aria-label","Household settings")')
+    expect(html).toContain('el("div","head-top")')
+    expect(html).toContain('el("button","settings-open")')
+    expect(html).toContain('aria-hidden="true"')
     expect(html).toContain("https://telegram.org/js/telegram-web-app.js")
     expect(html).toContain("Feedback ready")
     expect(html).toContain("Your next meal plan is still being generated.")
@@ -2008,13 +2011,14 @@ describe("Mini App HTTP boundary", () => {
     const card = window.document.createElement("section")
     card.className = "card"
     card.innerHTML =
-      '<header class="head"><div class="head-main"><h1 class="title">Week of Sep 28</h1><div class="head-action"><button class="plan-change">Change plan</button></div></div></header>'
+      '<header class="head"><div class="head-top"><div class="eyebrow">Kipp · School meal plan</div><button class="settings-open" type="button" aria-label="Household settings"></button></div><div class="head-main"><h1 class="title">Week of Sep 28</h1><div class="head-action"><button class="plan-change">Change plan</button></div></div></header>'
     app.replaceChildren(card)
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     expect(app.querySelector(".title")?.textContent).toBe("Week of Sep 28")
     expect(app.querySelector(".week-select")).toBeNull()
     expect(app.querySelector(".notice")).toBeNull()
+    expect(app.querySelector(".head-top .settings-open")?.getAttribute("aria-label")).toBe("Household settings")
   })
 
   it("renders the correct date and half-day badge for a sparse Sunday custom schedule", async () => {
@@ -2115,6 +2119,23 @@ describe("Mini App HTTP boundary", () => {
       { planId: "plan-current", lifecycle: "current", weekStart: "2026-09-27T18:30:00.000Z" },
       { planId: "plan-old", lifecycle: "historical", weekStart: "2026-09-20T18:30:00.000Z" },
     ]
+    const profile = JSON.parse(JSON.stringify(SEED_PROFILE)) as MealProfile
+    const schedule = JSON.parse(JSON.stringify(SEED_SCHEDULE)) as MealSchedule
+    const settings = {
+      configurationVersion: 1,
+      profile,
+      customPolicies: [],
+      schedule,
+      location: null,
+      eligibleEstablishedMeals: Object.fromEntries(
+        schedule.slots.map((slot) => [
+          slot.id,
+          (profile.mealDefinitions ?? [])
+            .filter((definition) => definition.status === "established" && definition.suitableSlots.includes(slot.id))
+            .map((definition) => definition.id),
+        ]),
+      ),
+    }
     const calls: string[] = []
     let planRequestCount = 0
     const delayedInitialPlan = { release: undefined as (() => void) | undefined }
@@ -2125,6 +2146,7 @@ describe("Mini App HTTP boundary", () => {
       calls.push(path)
       if (path === "/mini-app/api/session")
         return new Response(JSON.stringify({ token: "session-token" }), { status: 201 })
+      if (path === "/mini-app/api/profile") return new Response(JSON.stringify(settings))
       const selected = new URL(path, location.origin).searchParams.get("planId")
       const historical = selected === "plan-old"
       if (!historical && planRequestCount++ === 0) {
@@ -2173,6 +2195,11 @@ describe("Mini App HTTP boundary", () => {
     expect(app?.querySelector(".notice")).toBeNull()
     expect(app?.querySelector(".read-only-indicator")).toBeNull()
     expect(app?.querySelector(".plan-change")?.hidden).toBe(false)
+    const planChange = app?.querySelector(".plan-change") as unknown as { click: () => void } | null
+    planChange?.click()
+    expect(app?.querySelector(".sheet h2")?.textContent).toBe("Feedback for the whole plan")
+    const cancelFeedback = app?.querySelector(".sheet .actions button") as unknown as { click: () => void } | null
+    cancelFeedback?.click()
     const selectedWeek = () => {
       const select = app?.querySelector(".week-select") as unknown as {
         value: string
@@ -2212,6 +2239,17 @@ describe("Mini App HTTP boundary", () => {
     expect(app?.querySelector(".read-only-indicator")?.getAttribute("aria-label")).toBe("Read-only plan")
     expect(app?.querySelector(".plan-change")?.hidden).toBe(true)
     expect(app?.querySelector(".meal button")?.hidden).toBe(true)
+    const settingsButton = app?.querySelector(".settings-open") as unknown as { click: () => void } | null
+    settingsButton?.click()
+    await settle()
+    expect(app?.querySelector(".settings-form")).not.toBeNull()
+    const settingsBack = app?.querySelector(".settings-card .head button") as unknown as { click: () => void } | null
+    settingsBack?.click()
+    await settle()
+    expect(location.search).toBe("?planId=plan-old")
+    expect(selectedWeek()).toBe("Sep 21")
+    expect(app?.querySelector(".read-only-indicator")?.getAttribute("aria-label")).toBe("Read-only plan")
+    expect(calls).toContain("/mini-app/api/plan?planId=plan-old")
 
     choose("plan-current")
     await settle()
