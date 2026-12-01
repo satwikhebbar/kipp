@@ -301,6 +301,14 @@ export async function runMealPlanningAgentSession(
       }
       if (cachedClassification || requestSucceeded) classificationCache.set(key, classification)
     }
+    // Another batch may have obtained a valid verdict since this batch was cached.
+    const batchOutcomes = classification.policyOutcomes
+    classification = {
+      ...classification,
+      policyOutcomes: persistentPolicies.map(
+        (policy, index) => policyCache.get(JSON.stringify(policy)) ?? batchOutcomes[index],
+      ),
+    }
     const {
       nonOrdinaryEasyBuys,
       unsuitablePackedMeals,

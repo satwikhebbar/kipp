@@ -14,9 +14,9 @@ Build plan-wide options from the same authoritative evidence. For each item in t
 
 | Verdict | Conditions | Planner feedback |
 | --- | --- | --- |
-| Supported | Valid primary score at or above the threshold. | No policy failure. |
+| Supported | Valid primary score at or above the threshold, with no selected blocking gap. | No policy failure. |
 | Contradicted | Valid score at or below the negative threshold, with a recognized cell or plan-wide fact selected as contradictory by the companion question. | Use `persistent_policy_outcome_unsubstantiated` with policy ID, label, and the concise observed fact. Set day and slot only for a cell option. |
-| Uncertain | Valid score between thresholds, or a negative score without a usable contradictory fact. | Use `persistent_policy_outcome_unverified`. Cite a validated gap when present. Otherwise state that the verifier could not identify evidence supporting or contradicting the recorded claim. Leave day and slot absent when the evidence gives no location. |
+| Uncertain | A selected blocking gap, a valid score between thresholds, or a negative score without a usable contradictory fact. | Use `persistent_policy_outcome_unverified`. Cite a validated gap when present, including when the score is at or above the threshold. Otherwise state that the verifier could not identify evidence supporting or contradicting the recorded claim. Leave day and slot absent when the evidence gives no location. |
 | Verifier error | Request, transport, or protocol failure, or a missing or invalid primary score. | Add `persistent_policy_verifier_error` to `FAILURE_CODES`. Identify the policy and say whether the verifier was unavailable or returned no usable verdict. Omit cell details. |
 
 Check choice IDs against the options for that specific question and check that the option's kind fits the verdict. A valid negative score with `no_specific_evidence`, an absent choice, or an unrecognized choice becomes uncertain. A fact choice cannot turn a middle-band score into a violation. Keep the shared Decisions parser contract. A protocol exception from the parser follows the existing whole-batch failure path. Record different diagnostic categories for a negative score without usable evidence and a response that causes the parser to throw.

@@ -1706,6 +1706,9 @@ describe("bounded meal-planning agent session", () => {
       "persistent_policy_0",
       "persistent_policy_evidence_0",
     ])
+    expect(decide.mock.calls[1][0].state).toMatchObject({
+      policyEvidence: { persistent_policy_0: { policyId: "second" } },
+    })
     const evaluations = result.messages.filter(
       (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
     )
@@ -1716,6 +1719,38 @@ describe("bounded meal-planning agent session", () => {
         },
       },
     })
+  })
+
+  it("uses a later valid policy verdict when returning to an earlier cached batch", async () => {
+    const candidate = passingCandidate()
+    const policies = ["first", "second"].map((id) => ({
+      id,
+      label: id,
+      scope: "persistent" as const,
+      value: "Keep meals simple.",
+    }))
+    candidate.policyOutcomes = Object.fromEntries(
+      policies.map(({ id }) => [id, { outcome: "satisfied", rationale: "Done." }]),
+    )
+    const changed = structuredClone(candidate)
+    changed.policyOutcomes.second.rationale = "Still simple."
+    const sessionContext = contextWithCandidateDefinitions(context({ customPolicies: policies }), candidate)
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => ({
+      id: "missing-first",
+      model: "decisions",
+      provider: "OpenAI",
+      answers: policyDecisionAnswers(questions, undefined),
+      usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+    }))
+    const result = await runMealPlanningAgentSession(
+      providerWith(evaluateResponse(candidate), evaluateResponse(changed), proposeResponse(proposeInput(candidate))),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(result.terminal?.kind).toBe("propose_plan")
   })
 
   it("retries unanswered packing and policy checks without rechecking a valid policy", async () => {
