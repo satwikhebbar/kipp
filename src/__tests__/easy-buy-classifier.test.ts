@@ -259,6 +259,9 @@ describe("easy-buy classifier", () => {
         ],
       )
       expect(result.typedPolicyResults).toMatchObject([{ policyId: "variety", ruleId: "default", verdict }])
+      expect(result.policyOutcomes[0].verdict).toBe(
+        answer.choice === "supported" && !("probabilities" in answer) ? "verifier-error" : verdict,
+      )
       expect(questionsSeen[0]).toMatchObject({
         persistent_policy_0: {
           type: "choice",

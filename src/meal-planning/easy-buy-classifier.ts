@@ -562,7 +562,10 @@ export function createEasyBuyClassifier(
           verdict,
           ...(score === undefined ? {} : { score }),
         })
-        const usable = answer?.type === "choice" && ["supported", "contradicted", "uncertain"].includes(answer.choice)
+        const usable =
+          answer?.type === "choice" &&
+          (answer.choice === "uncertain" ||
+            ((answer.choice === "supported" || answer.choice === "contradicted") && score !== undefined))
         return {
           policyId: policy.policyId,
           label: policy.label,

@@ -1722,6 +1722,83 @@ describe("bounded meal-planning agent session", () => {
     })
   })
 
+  it.each([
+    "supported",
+    "contradicted",
+  ] as const)("retries an unscored typed %s verdict with unchanged evidence", async (choice) => {
+    const candidate = passingCandidate()
+    const policy = {
+      id: "typed",
+      label: "Typed",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "rule",
+          type: "free-form" as const,
+          instruction: "Keep meals simple",
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+          onTradeOff: "warn" as const,
+        },
+      ],
+    }
+    candidate.policyOutcomes["typed/rule"] = { outcome: "satisfied", rationale: "Simple." }
+    const decide = vi.fn<DecisionsClient["decide"]>()
+    decide.mockImplementation(async ({ questions }) => ({
+      id: "typed",
+      model: "decisions",
+      provider: "OpenAI",
+      answers: Object.fromEntries(
+        Object.entries(questions).map(([id, question]) => [
+          id,
+          question.type === "choice"
+            ? decide.mock.calls.length === 1
+              ? { type: "choice" as const, choice }
+              : { type: "choice" as const, choice: "supported", probabilities: { supported: 0.99 } }
+            : { type: "noul" as const, noul: 0.99 },
+        ]),
+      ),
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+    }))
+    const result = await runMealPlanningAgentSession(
+      providerWith(evaluateResponse(candidate), evaluateResponse(candidate), proposeResponse(proposeInput(candidate))),
+      [{ role: "user", text: "plan" }],
+      {
+        context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
+        easyBuyClassifier: createEasyBuyClassifier({ decide }),
+      },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(decide.mock.calls[1][0].questions.persistent_policy_0).toEqual(
+      decide.mock.calls[0][0].questions.persistent_policy_0,
+    )
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[0]).toMatchObject({
+      output: {
+        output: {
+          pass: false,
+          policyRuleResults: expect.arrayContaining([
+            expect.objectContaining({ ruleId: "rule", verdict: "uncertain", disposition: "block" }),
+          ]),
+        },
+      },
+    })
+    expect(evaluations[1]).toMatchObject({
+      output: {
+        output: {
+          pass: true,
+          policyRuleResults: expect.arrayContaining([
+            expect.objectContaining({ ruleId: "rule", verdict: "supported", disposition: "none" }),
+          ]),
+        },
+      },
+    })
+    expect(result.terminal?.kind).toBe("propose_plan")
+  })
+
   it("retains a typed rule verdict while retrying an unavailable legacy policy", async () => {
     const candidate = passingCandidate()
     const policies = [
