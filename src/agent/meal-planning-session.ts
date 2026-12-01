@@ -7,6 +7,7 @@ import type {
 } from "../meal-planning/easy-buy-classifier"
 import { findProhibitedEasyBuys, isKnownOrdinaryEasyBuy } from "../meal-planning/easy-buys"
 import {
+  cellsEqual,
   evaluateMealPlan,
   evaluateMealPlanSelection,
   evaluateMealPlanSelectionPatch,
@@ -39,6 +40,7 @@ import {
   acceptedOutputSchema,
   createEvaluateMealPlanTool,
   MEAL_PLANNING_TOOL,
+  type MealPlanComparison,
   mealPlanSelectionCandidateFromWire,
   mealPlanSelectionPatchFromWire,
   needsClarificationInputSchema,
@@ -77,6 +79,7 @@ Required ingredients and ingredient choices must use the exact ingredient spelli
 confirm that every ingredient name you returned uses its singular canonical form.
 policyOutcomes is an array of { policyId, outcome, rationale }; outcome is exactly one of 'satisfied', 'trade-off', or 'needs-clarification'. Each policy constitutes a self-check requirement; do not add a policy outcome solely to claim compliance.
 easyBuys is the short list of ordinary ingredients you are adding this week: staples, all-season vegetables and fruits, and everyday items from a neighborhood grocery. It is not the week's whole shopping list. Plain peanuts and roasted peanuts are allowed easy buys. Never add other long-shelf or specialty items (for example dry fruits, other nuts, seeds, jaggery, or paneer) to easyBuys; if the plan needs one, it must already be on hand. Do not place a dish name in easyBuys. Unless an inventory entry says otherwise, treat a listed fresh fruit or vegetable as sufficient for one planned meal; do not repeat it in easyBuys just because you use it. Pantry-baseline items are ordinarily stocked staples and may support normal reuse. When a request lists ingredients, ensure they are represented in inventory, pantry baseline, or easyBuys. Respect any configured dish-repeat limits and favorite-only repeat rules from the persistent policies; otherwise keep dishes distinct. A new week's plan should differ from the previous week's cooked mains while a fruit, dry fruit, or dry snack may repeat in a snack slot as a last resort. For an initial plan, the server reconciles easyBuys from the hydrated plan and the week's inventory/pantry before persisting; name your ordinary additions, but do not assume your list is authoritative.
+After a failed evaluation, address its latest specific failures. Preserve unaffected meals, ingredient choices, preparation decisions, and policy outcomes. Change additional cells only when interdependent constraints require it. Check the comparison for unintended changes. For revisions, keep all intended changes in the patch against the active plan. Re-evaluate the complete candidate and all constraints after every repair. If a policy verdict is uncertain, use available evidence or ask for clarification.
 Validate the candidate with evaluate_meal_plan, revise objective failures, self-check the free-form policies, then finish with exactly one terminal action. Call propose_plan only when the evaluation passes and every submitted feedback is represented by a feedbackItems entry or an outcome rationale. Include a short justification in propose_plan explaining the plan in plain language. Call needs_clarification when a targeted question is required to plan confidently; include every failure code from the latest evaluation when there is one. Before evaluation, use an empty reasonCodes list unless the clarification is caused directly by a known hard constraint; then include its applicable failure code, such as hard_exclusion. Keep the message concise, in plain language. Never expose opaque ids, credentials, or internal tokens in the message.
 
 ## Examples
@@ -283,11 +286,19 @@ export async function runMealPlanningAgentSession(
       },
     }
   }
+  let previousSelection: MealPlanSelectionEvaluation | undefined
   const evaluationTool = createEvaluateMealPlanTool(
     options.context,
     options.revisionBaseCandidate,
     (selection) => classifySemanticChecks(selection, options.context),
     (candidate) => resolveMealSessionReferences(candidate, options.context),
+    (selection) => {
+      if (!selection.candidate) return previousSelection ? { status: "unavailable" } : undefined
+      const previous = previousSelection
+      const comparison = previous ? compareEvaluations(previous, selection) : undefined
+      previousSelection = selection
+      return comparison
+    },
   )
   const registry: ToolRegistry = {
     [MEAL_PLANNING_TOOL.EVALUATE]: {
@@ -727,4 +738,99 @@ function enforceCompleteClarification(
   const opaqueIds = feedbackItems.map((item) => item.id)
   if (opaqueIds.some((id) => message.includes(id)))
     throw new ToolHandlerError("opaque feedback id was exposed in user-facing text", "invalid-state")
+}
+
+const COMPARISON_CELL_LIMIT = 8
+const COMPARISON_POLICY_LIMIT = 4
+const COMPARISON_BYTE_LIMIT = 1200
+
+/** Summarizes changes between two hydrated evaluations without copying prior plans. */
+export function compareEvaluations(
+  previous: MealPlanSelectionEvaluation,
+  current: MealPlanSelectionEvaluation,
+): MealPlanComparison {
+  const before = previous.candidate as MealPlanCandidate
+  const after = current.candidate as MealPlanCandidate
+  const cells: Array<{
+    day: string
+    slot: string
+    change: string
+    before?: string
+    after?: string
+    fields?: string[]
+  }> = []
+  const days = [...new Set([...Object.keys(before.grid), ...Object.keys(after.grid)])].sort()
+  for (const day of days) {
+    const slots = [...new Set([...Object.keys(before.grid[day] ?? {}), ...Object.keys(after.grid[day] ?? {})])].sort()
+    for (const slot of slots) {
+      const oldCell = before.grid[day]?.[slot]
+      const newCell = after.grid[day]?.[slot]
+      const key = `${day}\u0000${slot}`
+      const packingChanged =
+        previous.catalogApprovedPackedCells.has(key) !== current.catalogApprovedPackedCells.has(key)
+      if (oldCell && newCell && cellsEqual(oldCell, newCell) && !packingChanged) continue
+      const entry: (typeof cells)[number] = {
+        day,
+        slot,
+        change: !oldCell ? "added" : !newCell ? "removed" : "changed",
+      }
+      if (oldCell?.dish !== newCell?.dish || !oldCell || !newCell) {
+        if (oldCell) entry.before = oldCell.dish.slice(0, 60)
+        if (newCell) entry.after = newCell.dish.slice(0, 60)
+      } else {
+        const fields: string[] = []
+        if (oldCell.vegetarian !== newCell.vegetarian) fields.push("vegetarian")
+        if (oldCell.cookMinutes !== newCell.cookMinutes) fields.push("cookMinutes")
+        if (oldCell.priorNightPrep !== newCell.priorNightPrep) fields.push("prep")
+        if (JSON.stringify(oldCell.items) !== JSON.stringify(newCell.items)) fields.push("items")
+        if (packingChanged) fields.push("packingEvidence")
+        entry.fields = fields
+      }
+      cells.push(entry)
+    }
+  }
+  const policies: Array<{ policyId: string; change: string; before?: string; after?: string }> = []
+  for (const id of [...new Set([...Object.keys(before.policyOutcomes), ...Object.keys(after.policyOutcomes)])].sort()) {
+    const oldOutcome = before.policyOutcomes[id]
+    const newOutcome = after.policyOutcomes[id]
+    if (oldOutcome?.outcome === newOutcome?.outcome && oldOutcome?.rationale === newOutcome?.rationale) continue
+    const change = !oldOutcome
+      ? "added"
+      : !newOutcome
+        ? "removed"
+        : oldOutcome.outcome === newOutcome.outcome
+          ? "rationale"
+          : "changed"
+    policies.push({
+      policyId: id,
+      change,
+      ...(oldOutcome && change !== "rationale" ? { before: oldOutcome.outcome } : {}),
+      ...(newOutcome && change !== "rationale" ? { after: newOutcome.outcome } : {}),
+    })
+  }
+  const failureKeys = new Set(
+    current.evaluation.failures
+      .filter((failure) => failure.day && failure.slot)
+      .map((failure) => `${failure.day}\u0000${failure.slot}`),
+  )
+  cells.sort(
+    (a, b) => Number(failureKeys.has(`${b.day}\u0000${b.slot}`)) - Number(failureKeys.has(`${a.day}\u0000${a.slot}`)),
+  )
+  const result = {
+    changedCells: cells.length,
+    changedPolicies: policies.length,
+    cells: cells.slice(0, COMPARISON_CELL_LIMIT),
+    policies: policies.slice(0, COMPARISON_POLICY_LIMIT),
+    truncated: false,
+  }
+  result.truncated = result.cells.length < cells.length || result.policies.length < policies.length
+  while (
+    new TextEncoder().encode(JSON.stringify(result)).length > COMPARISON_BYTE_LIMIT &&
+    (result.cells.length || result.policies.length)
+  ) {
+    if (result.policies.length) result.policies.pop()
+    else result.cells.pop()
+    result.truncated = true
+  }
+  return result
 }
