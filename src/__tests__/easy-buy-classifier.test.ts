@@ -258,6 +258,10 @@ describe("easy-buy classifier", () => {
           },
         ],
       )
+      if (answer.choice === "contradicted")
+        expect(result.policyOutcomes[0].reason).toBe(
+          verdict === "contradicted" ? "claim-contradicted" : "ambiguous-score",
+        )
       expect(result.typedPolicyResults).toMatchObject([{ policyId: "variety", ruleId: "default", verdict }])
       expect(result.policyOutcomes[0].verdict).toBe(
         answer.choice === "supported" && !("probabilities" in answer) ? "verifier-error" : verdict,

@@ -386,12 +386,15 @@ export async function runMealPlanningAgentSession(
         .filter((result) => result.disposition === "block")
         .map((result) => ({
           code:
-            result.verdict === "contradicted"
+            result.verdict === "contradicted" || result.verdict === "supported"
               ? ("persistent_policy_outcome_unsubstantiated" as const)
               : ("persistent_policy_outcome_unverified" as const),
           policyId: result.policyId,
           ruleId: result.ruleId,
-          detail: `policy "${result.policyId}" rule "${result.ruleId}" is ${result.verdict}`,
+          detail:
+            result.verdict === "supported" && result.claim?.outcome === "trade-off"
+              ? `policy "${result.policyId}" rule "${result.ruleId}" has a verified compromise; remove the compromise from the plan`
+              : `policy "${result.policyId}" rule "${result.ruleId}" is ${result.verdict}`,
         })),
       ...policyOutcomes.flatMap((policy, index) => {
         if (persistentPolicies[index].ruleId || policy.verdict === "supported") return []
@@ -492,6 +495,7 @@ export async function runMealPlanningAgentSession(
               )
             : evaluateMealPlanSelection(candidate as MealPlanSelectionCandidate, evaluationContext)
         selectionEvaluation = await classifySemanticChecks(selectionEvaluation, evaluationContext)
+        latestEvaluation = selectionEvaluation.evaluation
         if (!selectionEvaluation.candidate)
           throw new ToolHandlerError(
             "proposed plan could not be hydrated",

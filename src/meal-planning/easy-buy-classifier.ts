@@ -116,6 +116,7 @@ export interface PolicyVerificationDiagnostic {
     | PolicyFact
     | PolicyGap
     | "claim-supported"
+    | "claim-contradicted"
     | "parent-clarification"
     | "ambiguous-score"
     | "missing-evidence-choice"
@@ -573,7 +574,9 @@ export function createEasyBuyClassifier(
           reason: usable
             ? verdict === "supported"
               ? "claim-supported"
-              : "ambiguous-score"
+              : verdict === "contradicted"
+                ? "claim-contradicted"
+                : "ambiguous-score"
             : answer === undefined
               ? "missing-primary-answer"
               : "invalid-primary-answer",

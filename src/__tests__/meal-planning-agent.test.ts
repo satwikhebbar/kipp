@@ -1270,7 +1270,7 @@ describe("bounded meal-planning agent session", () => {
       proposeResponse({ candidate: mealPlanSelectionCandidateToWire(proposedCandidate) }),
       clarifyResponse({
         message: "Please choose a different packed meal that can be verified for this slot.",
-        reasonCodes: [],
+        reasonCodes: [expectedFailureCode],
         interaction: { kind: "reply" },
       }),
     )
@@ -2219,6 +2219,77 @@ describe("bounded meal-planning agent session", () => {
             claim: { outcome: "trade-off" },
           },
         ],
+      },
+    })
+  })
+
+  it("reports a blocked verified trade-off as a compromise", async () => {
+    const candidate = passingCandidate()
+    candidate.policyOutcomes["custom/free"] = { outcome: "trade-off", rationale: "A compromise" }
+    const policy = {
+      id: "custom",
+      label: "Custom",
+      scope: "persistent" as const,
+      value: "Reference",
+      rules: [
+        {
+          id: "free",
+          type: "free-form" as const,
+          instruction: "Prefer variety",
+          onFailure: "block" as const,
+          onUncertainty: "block" as const,
+          onTradeOff: "block" as const,
+        },
+      ],
+    }
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        return {
+          id: "id",
+          model: "model",
+          provider: "provider",
+          answers: Object.fromEntries(
+            Object.entries(questions).map(([id, question]) => [
+              id,
+              question.type === "choice"
+                ? { type: "choice" as const, choice: "supported", probabilities: { supported: 0.99 } }
+                : { type: "noul" as const, noul: 0.99 },
+            ]),
+          ),
+          usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        clarifyResponse({
+          message: "Please clarify.",
+          reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      {
+        context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
+        easyBuyClassifier: createEasyBuyClassifier(decisions),
+      },
+    )
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluation).toMatchObject({
+      output: {
+        ok: true,
+        output: {
+          pass: false,
+          failures: [
+            expect.objectContaining({
+              code: "persistent_policy_outcome_unsubstantiated",
+              detail: expect.stringContaining("verified compromise; remove"),
+            }),
+          ],
+        },
       },
     })
   })

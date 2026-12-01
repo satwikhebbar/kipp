@@ -2580,7 +2580,7 @@ describe("structured meal hydration", () => {
     }
     const ctx = baseContext({
       customPolicies: [typed, legacy, persistent],
-      recentPolicySnapshot: [typed],
+      recentPolicySnapshot: [typed, legacy],
       recentPlan: grid,
       request: { kind: "revision", text: "Keep breakfast" },
     })
@@ -2595,9 +2595,12 @@ describe("structured meal hydration", () => {
       evaluateMealPlanSelectionPatch({ grid: {} }, base, { ...ctx, recentPolicySnapshot: snapshot }).candidate
         ?.policyOutcomes
     expect(inherit(undefined)).toEqual({ legacy: claim })
-    expect(inherit([{ ...typed, rules: [{ ...rule, instruction: "Different" }] }])).toEqual({ legacy: claim })
-    expect(inherit([{ ...typed, scope: "persistent" }])).toEqual({ legacy: claim })
-    expect(inherit([{ ...typed, rules: [{ ...rule, id: "other" }] }])).toEqual({ legacy: claim })
+    expect(inherit([{ ...legacy, value: "Changed" }])).toEqual({})
+    expect(inherit([{ ...legacy, scope: "persistent" }])).toEqual({})
+    expect(inherit([legacy])).toEqual({ legacy: claim })
+    expect(inherit([{ ...typed, rules: [{ ...rule, instruction: "Different" }] }])).toEqual({})
+    expect(inherit([{ ...typed, scope: "persistent" }])).toEqual({})
+    expect(inherit([{ ...typed, rules: [{ ...rule, id: "other" }] }])).toEqual({})
     expect(
       inherit([
         {
@@ -2614,7 +2617,7 @@ describe("structured meal hydration", () => {
           ],
         },
       ]),
-    ).toEqual({ legacy: claim })
+    ).toEqual({})
   })
 
   it("inherits legacy claims only from a valid same-scope and same-instruction snapshot", () => {
@@ -2644,6 +2647,36 @@ describe("structured meal hydration", () => {
     expect(evaluate([{ ...policy, value: "Different instruction" }]).candidate?.policyOutcomes).toEqual({})
     expect(evaluate([{ ...policy, scope: "current_week" }]).candidate?.policyOutcomes).toEqual({})
     expect(evaluate([{ ...policy, value: "" }]).candidate?.policyOutcomes).toEqual({})
+  })
+
+  it("inherits only the exact migrated variety seed without a snapshot", () => {
+    const policy = {
+      id: "relevant-variety",
+      label: "Variety",
+      scope: "persistent" as const,
+      value: "Repeat a dish at most twice in the plan, and only when it is marked as a favourite.",
+    }
+    const grid = gridFrom([["Mon", "breakfast", "paratha"]])
+    const base = {
+      grid,
+      easyBuys: [],
+      policyOutcomes: { "relevant-variety": { outcome: "satisfied" as const, rationale: "saved" } },
+    }
+    const ctx = baseContext({
+      customPolicies: [policy],
+      recentPlan: grid,
+      request: { kind: "revision", text: "Keep breakfast" },
+    })
+    expect(evaluateMealPlanSelectionPatch({ grid: {} }, base, ctx).candidate?.policyOutcomes).toEqual(
+      base.policyOutcomes,
+    )
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {}, policyOutcomes: {} }, base, ctx).candidate?.policyOutcomes,
+    ).toEqual({})
+    expect(
+      evaluateMealPlanSelectionPatch({ grid: {} }, base, { ...ctx, recentPolicySnapshot: [] }).candidate
+        ?.policyOutcomes,
+    ).toEqual({})
   })
 
   it("accepts a fresh rule claim after correcting malformed inactive snapshot rules", () => {

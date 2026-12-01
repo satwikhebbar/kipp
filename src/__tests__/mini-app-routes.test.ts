@@ -1076,11 +1076,18 @@ describe("Mini App HTTP boundary", () => {
       expect(app?.querySelectorAll('[data-rule="instruction"]')).toHaveLength(1)
       expect(app?.querySelectorAll('[data-rule="raw"]')).toHaveLength(0)
       const draftRow = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
-      const reference = draftRow?.querySelector('[data-policy="value"]') as unknown as {
+      ;(draftRow?.querySelector('[data-policy="id"]') as unknown as { value: string }).value = "renamed-policy"
+      draftRow
+        ?.querySelector('button[data-action="add-limit-rule"]')
+        ?.dispatchEvent(new window.Event("click", { bubbles: true }))
+      expect(app?.querySelectorAll('[data-rule="raw"]')).toHaveLength(0)
+      expect(app?.querySelectorAll('[data-rule="instruction"]')).toHaveLength(1)
+      const renamedRow = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
+      const reference = renamedRow?.querySelector('[data-policy="value"]') as unknown as {
         value: string
         readOnly: boolean
       }
-      const instruction = draftRow?.querySelector('[data-rule="instruction"]') as unknown as { value: string }
+      const instruction = renamedRow?.querySelector('[data-rule="instruction"]') as unknown as { value: string }
       expect(reference.readOnly).not.toBe(true)
       reference.value = "Keep meals simple"
       instruction.value = "Prefer familiar meals"
@@ -1088,7 +1095,10 @@ describe("Mini App HTTP boundary", () => {
       await settle()
       expect(state.customPolicies.at(-1)).toMatchObject({
         value: "Keep meals simple",
-        rules: [{ instruction: "Prefer familiar meals" }],
+        rules: [
+          expect.objectContaining({ instruction: "Prefer familiar meals" }),
+          expect.objectContaining({ type: "structured" }),
+        ],
       })
       const savedNew = [...(app?.querySelectorAll(".settings-policy") ?? [])].at(-1)
       expect(

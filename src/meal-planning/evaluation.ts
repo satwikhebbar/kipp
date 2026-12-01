@@ -131,10 +131,6 @@ export function evaluateMealPlanSelectionPatch(
   for (const rawPolicy of context.customPolicies) {
     const policy = adaptLegacyPolicy(rawPolicy)
     const old = previous.get(policy.id)
-    if (policy.scope !== "persistent" && policy.rules === undefined) {
-      if (base.policyOutcomes[policy.id]) inherited[policy.id] = base.policyOutcomes[policy.id]
-      continue
-    }
     if (!customPolicySchema.safeParse(policy).success) continue
     const compatibleBaseline = old && old.scope === policy.scope && customPolicySchema.safeParse(old).success
     if (policy.rules === undefined) {
@@ -144,6 +140,13 @@ export function evaluateMealPlanSelectionPatch(
         base.policyOutcomes[policy.id]
       )
         inherited[policy.id] = base.policyOutcomes[policy.id]
+    } else if (
+      !context.recentPolicySnapshot &&
+      policy.id === "relevant-variety" &&
+      JSON.stringify(policy.rules) === JSON.stringify(adaptLegacyPolicy({ ...policy, rules: undefined }).rules) &&
+      base.policyOutcomes[policy.id]
+    ) {
+      inherited[policy.id] = base.policyOutcomes[policy.id]
     } else if (compatibleBaseline && Array.isArray(old.rules)) {
       for (const rule of policy.rules) {
         if (rule.type !== "free-form") continue
