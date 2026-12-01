@@ -18,11 +18,17 @@ import type {
   MealPlanSelectionEvaluation,
   MealPlanSelectionPatch,
   MealSchedule,
+  MealSlot,
   PolicyRuleResult,
 } from "./types"
 
 const MAX_PRIOR_NIGHT_PREP_PER_DAY = 2
 const DEFAULT_URGENT_USE_BY_DAY = "Tue"
+
+/** Identifies slots whose planned cooking counts toward the morning budget. */
+export function countsTowardMorningCooking(slot: MealSlot): boolean {
+  return slot.packed || slot.id === "breakfast"
+}
 
 /** Normalize a dish name for case- and whitespace-insensitive comparisons. */
 function normalizeDishName(value: string): string {
@@ -477,9 +483,7 @@ export function evaluateMealPlan(
   const coverage = computeCoverageSet(context)
   const closedDays = new Set(coverage.closedDays)
   const dayIndex = new Map(schedule.days.map((day, index) => [day, index]))
-  const morningSlotIds = new Set(
-    schedule.slots.filter((slot) => slot.packed || slot.id === "breakfast").map((slot) => slot.id),
-  )
+  const morningSlotIds = new Set(schedule.slots.filter(countsTowardMorningCooking).map((slot) => slot.id))
   const refs = cellsIn(candidate.grid)
   const refsByDay = new Map<string, GridCellRef[]>()
   for (const ref of refs) {

@@ -1440,7 +1440,9 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
             Object.entries(body.questions ?? {}).map(([id, question]) => [
               id,
               question.type === "choice"
-                ? { type: "choice", choice: "supported", probabilities: { supported: 0.99 } }
+                ? id.startsWith("persistent_policy_evidence_")
+                  ? { type: "choice", choice: "no_specific_evidence" }
+                  : { type: "choice", choice: "supported", probabilities: { supported: 0.99 } }
                 : { type: "noul", noul: 0.99 },
             ]),
           )

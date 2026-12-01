@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest"
-import { createEasyBuyClassifier, DEFAULT_ORDINARY_EASY_BUY_THRESHOLD } from "../meal-planning/easy-buy-classifier"
+import {
+  createEasyBuyClassifier,
+  DEFAULT_ORDINARY_EASY_BUY_THRESHOLD,
+  type PersistentPolicyCheck,
+} from "../meal-planning/easy-buy-classifier"
 import { findProhibitedEasyBuys } from "../meal-planning/easy-buys"
 import type { DecisionAnswer, DecisionsClient } from "../providers/openrouter-decisions"
 
@@ -10,7 +14,10 @@ function decisionsReturning(probabilities: number[], seen: string[][] = []): Dec
       seen.push(ids)
       const answers: Record<string, DecisionAnswer> = {}
       ids.forEach((id, index) => {
-        answers[id] = { type: "noul", noul: probabilities[index] ?? 0 }
+        answers[id] =
+          questions[id].type === "choice"
+            ? { type: "choice", choice: "no_specific_evidence" }
+            : { type: "noul", noul: probabilities[index] ?? 0 }
       })
       return {
         id: "gen-dec",
@@ -22,6 +29,179 @@ function decisionsReturning(probabilities: number[], seen: string[][] = []): Dec
     },
   }
 }
+
+function classifyPolicies(
+  answers: (questions: Parameters<DecisionsClient["decide"]>[0]["questions"]) => Record<string, DecisionAnswer>,
+  ...policies: PersistentPolicyCheck[]
+) {
+  const fixture = decisionsReturning([])
+  const decide = vi.fn<DecisionsClient["decide"]>().mockImplementation(async (request) => ({
+    ...(await fixture.decide(request)),
+    answers: answers(request.questions),
+  }))
+  return createEasyBuyClassifier({ decide }).classify([], [], policies)
+}
+
+describe("persistent policy classifier", () => {
+  const check: PersistentPolicyCheck = {
+    policyId: "snack-policy",
+    label: "Quick snacks",
+    value: "School snacks should usually be dry, quick to pack, and not cooked that morning.",
+    outcome: "satisfied",
+    rationale: "No snacks are cooked that morning.",
+    easyBuys: [],
+    weeklyInventory: { items: [], notes: [] },
+    priorWeekPlanCells: [],
+    planCells: [
+      {
+        day: "Mon",
+        slot: "snack1",
+        dish: "crackers",
+        ingredients: ["tomatoes"],
+        cookMinutes: 8,
+        priorNightPrep: false,
+        morningCookingSlot: true,
+        packedSlot: true,
+      },
+    ],
+  }
+
+  it.each([
+    "satisfied",
+    "trade-off",
+  ] as const)("supports a grounded %s claim at the positive threshold", async (outcome) => {
+    const result = await classifyPolicies(
+      () => ({
+        persistent_policy_0: { type: "noul", noul: DEFAULT_ORDINARY_EASY_BUY_THRESHOLD },
+      }),
+      {
+        ...check,
+        outcome,
+        rationale:
+          outcome === "trade-off"
+            ? "Monday's snack is an exception and needs eight minutes of cooking."
+            : "Most snacks are prepared ahead.",
+      },
+    )
+    expect(result.policyOutcomes).toMatchObject([{ verdict: "supported", score: DEFAULT_ORDINARY_EASY_BUY_THRESHOLD }])
+  })
+
+  it.each([
+    [
+      1 - DEFAULT_ORDINARY_EASY_BUY_THRESHOLD,
+      "planned morning cooking",
+      "contradicted",
+      "morning-cooking",
+      "Mon",
+      "8 minutes",
+    ],
+    [0.55, "dry when packed", "uncertain", "dryness-unknown", "Mon", "dry when packed"],
+    [0.99, "dry when packed", "uncertain", "dryness-unknown", "Mon", "dry when packed"],
+    [0.01, "dry when packed", "uncertain", "dryness-unknown", "Mon", "dry when packed"],
+    [0.55, "planned morning cooking", "uncertain", "ambiguous-score", undefined, "could not identify evidence"],
+    [0.01, "invented", "uncertain", "missing-evidence-choice", undefined, "could not identify evidence"],
+    [0.01, "no_specific_evidence", "uncertain", "missing-evidence-choice", undefined, "could not identify evidence"],
+  ] as const)("maps score %s and choice %s to %s", async (score, option, verdict, reason, day, detail) => {
+    const result = await classifyPolicies((questions) => {
+      const question = questions.persistent_policy_evidence_0
+      if (question.type !== "choice") throw new Error("Expected an evidence choice")
+      const choice =
+        Object.keys(question.criteria).find((id) => String(question.criteria[id]).includes(option)) ?? option
+      return {
+        persistent_policy_0: { type: "noul", noul: score },
+        persistent_policy_evidence_0: { type: "choice", choice, confidence: 0.9 },
+      }
+    }, check)
+    const [policy] = result.policyOutcomes
+    expect(policy).toMatchObject({
+      verdict,
+      reason,
+      score,
+      choiceConfidence: 0.9,
+      detail: expect.stringContaining(detail),
+    })
+    if (day) expect(policy).toMatchObject({ day, slot: "snack1" })
+    else {
+      expect(policy).not.toHaveProperty("day")
+      expect(policy).not.toHaveProperty("slot")
+    }
+  })
+
+  it("offers recorded non-dry packing as a fact without offering a dryness gap", async () => {
+    const result = await classifyPolicies(
+      (questions) => {
+        const question = questions.persistent_policy_evidence_0
+        if (question.type !== "choice") throw new Error("Expected an evidence choice")
+        expect(Object.values(question.criteria)).not.toContainEqual(
+          expect.stringContaining("whether Mon snack1 is dry"),
+        )
+        const fact = Object.entries(question.criteria).find(([, detail]) =>
+          String(detail).includes("recorded as non-dry"),
+        )
+        expect(fact).toBeDefined()
+        return {
+          persistent_policy_0: { type: "noul", noul: 0.01 },
+          persistent_policy_evidence_0: { type: "choice", choice: fact?.[0] ?? "" },
+        }
+      },
+      { ...check, planCells: check.planCells.map((cell) => ({ ...cell, packedFood: { suitable: true, dry: false } })) },
+    )
+    expect(result.policyOutcomes).toMatchObject([
+      { verdict: "contradicted", reason: "packed-food-not-dry", day: "Mon", slot: "snack1" },
+    ])
+  })
+
+  it.each([
+    [undefined, "missing-primary-answer"],
+    [{ type: "noul", noul: Number.NaN }, "invalid-primary-answer"],
+    [{ type: "noul", noul: 1.01 }, "invalid-primary-answer"],
+    [{ type: "choice", choice: "supported" }, "invalid-primary-answer"],
+  ] as const)("records an unusable primary answer %j as a verifier error", async (answer, reason) => {
+    const result = await classifyPolicies(
+      () => ({
+        ...(answer ? { persistent_policy_0: answer } : {}),
+        persistent_policy_evidence_0: { type: "choice", choice: "no_specific_evidence", confidence: -1 },
+      }),
+      check,
+    )
+    const [policy] = result.policyOutcomes
+    expect(policy).toMatchObject({ verdict: "verifier-error", reason })
+    expect(policy).not.toHaveProperty("score")
+    expect(policy).not.toHaveProperty("choiceConfidence")
+    expect(result.usage.inputTokens).toBe(10)
+  })
+
+  it("rejects evidence IDs from another policy and offers purchase facts only for final easy buys", async () => {
+    const result = await classifyPolicies(
+      (questions) => {
+        const first = questions.persistent_policy_evidence_0
+        const second = questions.persistent_policy_evidence_1
+        if (first.type !== "choice" || second.type !== "choice") throw new Error("Expected policy evidence choices")
+        expect(Object.values(first.criteria)).not.toContainEqual(expect.stringContaining("tomatoes as an easy buy"))
+        const tomato = Object.keys(second.criteria).find((id) =>
+          String(second.criteria[id]).includes("tomatoes as an easy buy"),
+        )
+        expect(tomato).toBeDefined()
+        return {
+          persistent_policy_0: { type: "noul", noul: 0.01 },
+          persistent_policy_evidence_0: { type: "choice", choice: tomato ?? "" },
+          persistent_policy_1: { type: "noul", noul: 0.01 },
+          persistent_policy_evidence_1: { type: "choice", choice: tomato ?? "" },
+        }
+      },
+      check,
+      { ...check, policyId: "tomato-policy", value: "Do not buy tomatoes.", easyBuys: ["tomatoes"] },
+    )
+    expect(result.policyOutcomes).toMatchObject([
+      { verdict: "uncertain", reason: "missing-evidence-choice" },
+      { verdict: "contradicted", reason: "easy-buy", detail: expect.stringContaining("tomatoes as an easy buy") },
+    ])
+    for (const outcome of result.policyOutcomes) {
+      expect(outcome).not.toHaveProperty("day")
+      expect(outcome).not.toHaveProperty("slot")
+    }
+  })
+})
 
 describe("deterministic easy-buy token matching", () => {
   it("matches prohibited stems only as whole words", () => {
@@ -221,57 +401,10 @@ describe("easy-buy classifier", () => {
     expect(instructions).toContain("dry and spill-resistant")
   })
 
-  it("distinguishes supported from unsupported persistent-policy outcomes", async () => {
-    const check = {
-      policyId: "snack-policy",
-      label: "Dry snacks",
-      value: "Every school snack is dry.",
-      outcome: "satisfied" as const,
-      rationale: "The snack cells use dry, portable meals.",
-      easyBuys: ["banana"],
-      weeklyInventory: {
-        items: [{ name: "carrots", status: "unavailable" as const, quantityNote: "out this week" }],
-        notes: [],
-      },
-      priorWeekPlanCells: [],
-      planCells: [
-        {
-          day: "Mon",
-          slot: "snack1",
-          dish: "banana",
-          ingredients: ["banana"],
-          cookMinutes: 0,
-          priorNightPrep: false,
-        },
-        {
-          day: "Mon",
-          slot: "school-lunch",
-          dish: "rice",
-          ingredients: ["rice"],
-          cookMinutes: 15,
-          priorNightPrep: true,
-        },
-      ],
-    }
-    const supported = await createEasyBuyClassifier(decisionsReturning([0.99])).classify([], [], [check])
-    expect(supported.unsupportedPolicyOutcomes).toEqual([])
-    expect(supported.unverifiedPolicyOutcomes).toEqual([])
-
-    const unsupported = await createEasyBuyClassifier(decisionsReturning([0.01])).classify([], [], [check])
-    expect(unsupported.unsupportedPolicyOutcomes).toEqual([
-      {
-        policyId: "snack-policy",
-        label: "Dry snacks",
-        detail: 'outcome "satisfied" for persistent policy "Dry snacks" is not supported by the hydrated plan',
-      },
-    ])
-
-    const uncertain = await createEasyBuyClassifier(decisionsReturning([0.55])).classify([], [], [check])
-    expect(uncertain.unsupportedPolicyOutcomes).toEqual([])
-    expect(uncertain.unverifiedPolicyOutcomes).toMatchObject([{ policyId: "snack-policy", label: "Dry snacks" }])
-
+  it("judges a trade-off against the current policy and the recorded outcome", async () => {
     const fruitTradeOff = {
-      ...check,
+      easyBuys: [],
+      priorWeekPlanCells: [],
       policyId: "fruit-target",
       label: "Fruit target",
       value: "Pack fruit in exactly three snacks each week.",
@@ -319,15 +452,16 @@ describe("easy-buy classifier", () => {
     }
     const classifier = createEasyBuyClassifier(tradeOffDecisions)
     const supportedTradeOff = await classifier.classify([], [], [fruitTradeOff])
-    expect(supportedTradeOff.unsupportedPolicyOutcomes).toEqual([])
-    expect(supportedTradeOff.unverifiedPolicyOutcomes).toEqual([])
+    expect(supportedTradeOff.policyOutcomes).toMatchObject([{ verdict: "supported" }])
     expect(capturedCriteria).toMatchObject({
       true: expect.stringContaining("A trade-off need not fully satisfy the policy"),
       false: expect.stringContaining("No actual shortfall or compromise against this policy is shown"),
     })
     acceptTradeOff = false
     const unsupportedTradeOff = await classifier.classify([], [], [fruitTradeOff])
-    expect(unsupportedTradeOff.unsupportedPolicyOutcomes).toMatchObject([{ policyId: "fruit-target" }])
+    expect(unsupportedTradeOff.policyOutcomes).toMatchObject([
+      { policyId: "fruit-target", verdict: "uncertain", reason: "missing-evidence-choice" },
+    ])
     expect(capturedCriteria).toMatchObject({
       false: expect.stringContaining(
         "Do not reject a truthful trade-off merely because the plan does not fully satisfy the policy",
@@ -337,17 +471,21 @@ describe("easy-buy classifier", () => {
 
   it("batches feedback satisfaction with item, packed-meal, and policy checks", async () => {
     let capturedQuestions: Record<string, { type: string; instructions: unknown }> | undefined
+    let capturedState: unknown
     const decisions: DecisionsClient = {
-      async decide({ questions }) {
+      async decide({ questions, state }) {
         capturedQuestions = questions
+        capturedState = state
         return {
           id: "gen-dec",
           model: "openai/gpt-6-luna-decisions",
           provider: "OpenAI",
           answers: Object.fromEntries(
-            Object.keys(questions).map((id) => [
+            Object.entries(questions).map(([id, question]) => [
               id,
-              { type: "noul" as const, noul: id === "feedback_0" ? 0.01 : 0.99 },
+              question.type === "choice"
+                ? { type: "choice", choice: "no_specific_evidence" }
+                : { type: "noul", noul: id === "feedback_0" ? 0.01 : 0.99 },
             ]),
           ),
           usage: { inputTokens: 17, outputTokens: 3, costUsd: 0.004 },
@@ -405,6 +543,7 @@ describe("easy-buy classifier", () => {
       "easy_buy_0",
       "packed_meal_0",
       "persistent_policy_0",
+      "persistent_policy_evidence_0",
       "feedback_0",
     ])
     expect(capturedQuestions?.feedback_0?.instructions).toMatchObject({
@@ -412,9 +551,14 @@ describe("easy-buy classifier", () => {
       scope: feedback.scope,
       beforeAfter: feedback.changes,
     })
-    expect(capturedQuestions?.persistent_policy_0?.instructions).toMatchObject({
-      weeklyInventory: policy.weeklyInventory,
+    expect(capturedState).toMatchObject({
+      policyEvidence: { persistent_policy_0: { weeklyInventory: policy.weeklyInventory } },
     })
+    expect(capturedQuestions?.persistent_policy_0?.instructions).toContain("policyEvidence.persistent_policy_0")
+    expect(capturedQuestions?.persistent_policy_evidence_0?.instructions).toContain(
+      "policyEvidence.persistent_policy_0",
+    )
+    expect(result.policyOutcomes).toMatchObject([{ verdict: "supported" }])
     expect(result.unaddressedFeedback).toEqual([
       {
         feedbackId: feedback.feedbackId,

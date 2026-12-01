@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import {
   createEvaluateMealPlanTool,
   mealPlanEvaluationSchema,
@@ -14,6 +14,7 @@ import {
 import { loadScenarios } from "../meal-planning/corpus/load"
 import { createEasyBuyClassifier } from "../meal-planning/easy-buy-classifier"
 import { evaluateMealPlan, evaluateMealPlanSelectionPatch } from "../meal-planning/evaluation"
+import { hydrateMealPlan } from "../meal-planning/hydration"
 import { mealSessionReferences, resolveMealSessionReferences } from "../meal-planning/session-references"
 import type {
   MealCell,
@@ -26,7 +27,12 @@ import type {
 } from "../meal-planning/types"
 import type { ToolProviderClient } from "../providers"
 import { strictToolDeclaration } from "../providers/llm"
-import type { DecisionsClient } from "../providers/openrouter-decisions"
+import {
+  createOpenRouterDecisionsClient,
+  type DecisionAnswer,
+  type DecisionState,
+  type DecisionsClient,
+} from "../providers/openrouter-decisions"
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const SLOT_COOK: Record<string, number> = { breakfast: 15, snack1: 0, snack2: 0, "school-lunch": 20, "home-lunch": 20 }
@@ -291,6 +297,54 @@ function proposeInput(candidate: unknown, feedbackItems?: unknown) {
   }
 }
 
+function policyDecisionAnswers(
+  questions: Parameters<DecisionsClient["decide"]>[0]["questions"],
+  score: number | undefined,
+  evidenceText?: string,
+): Record<string, DecisionAnswer> {
+  const answers: Record<string, DecisionAnswer> = {}
+  for (const [id, question] of Object.entries(questions)) {
+    if (question.type === "choice") {
+      const selection =
+        evidenceText === undefined
+          ? undefined
+          : Object.entries(question.criteria).find(([, description]) => String(description).includes(evidenceText))
+      if (evidenceText !== undefined) expect(selection).toBeDefined()
+      answers[id] = { type: "choice", choice: selection?.[0] ?? "no_specific_evidence", confidence: 0.91 }
+    } else if (id === "persistent_policy_0") {
+      if (score !== undefined) answers[id] = { type: "noul", noul: score }
+    } else {
+      answers[id] = { type: "noul", noul: 0.99 }
+    }
+  }
+  return answers
+}
+
+function policyDecisions(score: number, evidenceText?: string): DecisionsClient {
+  return {
+    decide: vi.fn<DecisionsClient["decide"]>().mockImplementation(async ({ questions }) => ({
+      id: "gen",
+      model: "decisions",
+      provider: "OpenAI",
+      answers: policyDecisionAnswers(questions, score, evidenceText),
+      usage: { inputTokens: 5, outputTokens: 0, costUsd: 0.002 },
+    })),
+  }
+}
+
+function firstPolicyEvidence(state: DecisionState) {
+  if (typeof state !== "object" || !("policyEvidence" in state)) throw new Error("Missing policy evidence")
+  return (
+    state.policyEvidence as Record<
+      string,
+      {
+        planCells: { day: string; slot: string; priorNightPrep: boolean; packedFood?: { dry: boolean } }[]
+        priorWeekPlanCells: { day: string; slot: string; dish: string }[]
+      }
+    >
+  ).persistent_policy_0
+}
+
 function feedbackDecisions(options: { failFirst?: boolean } = {}): { client: DecisionsClient; calls: () => number } {
   let calls = 0
   return {
@@ -385,6 +439,7 @@ describe("evaluation comparisons", () => {
       evaluation,
       failures: [],
       catalogApprovedPackedCells: new Set<string>(),
+      packedFoodByCell: new Map(),
       provisionalMealDefinitions: [],
     })
     const result = compareEvaluations(selection(original), selection(changed))
@@ -459,6 +514,7 @@ describe("evaluation comparisons", () => {
       evaluation,
       failures: [],
       catalogApprovedPackedCells: new Set(packed),
+      packedFoodByCell: new Map(),
       provisionalMealDefinitions: [],
     })
     const broad = compareEvaluations(selection(candidate), selection(next))
@@ -607,12 +663,7 @@ describe("bounded meal-planning agent session", () => {
           id: "gen",
           model: "decisions",
           provider: "OpenAI",
-          answers: Object.fromEntries(
-            Object.keys(questions).map((id) => [
-              id,
-              { type: "noul" as const, noul: id.startsWith("persistent_policy_") ? 0.01 : 0.99 },
-            ]),
-          ),
+          answers: policyDecisionAnswers(questions, 0.01, "how long Mon snack1 takes to pack"),
           usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
         }
       },
@@ -622,7 +673,7 @@ describe("bounded meal-planning agent session", () => {
       evaluatePatchResponse(second),
       clarifyResponse({
         message: "Please clarify the snack policy.",
-        reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+        reasonCodes: ["persistent_policy_outcome_unverified"],
         interaction: { kind: "reply" },
       }),
     )
@@ -638,18 +689,14 @@ describe("bounded meal-planning agent session", () => {
     expect(outputs[0]).toMatchObject({
       output: {
         output: {
-          failures: expect.arrayContaining([
-            expect.objectContaining({ code: "persistent_policy_outcome_unsubstantiated" }),
-          ]),
+          failures: expect.arrayContaining([expect.objectContaining({ code: "persistent_policy_outcome_unverified" })]),
         },
       },
     })
     expect(outputs[1]).toMatchObject({
       output: {
         output: {
-          failures: expect.arrayContaining([
-            expect.objectContaining({ code: "persistent_policy_outcome_unsubstantiated" }),
-          ]),
+          failures: expect.arrayContaining([expect.objectContaining({ code: "persistent_policy_outcome_unverified" })]),
           comparison: {
             changedCells: 2,
             changedPolicies: 1,
@@ -906,8 +953,14 @@ describe("bounded meal-planning agent session", () => {
   it.each([
     ["added ingredient", ["Bread", "chocolate syrup", "cucumber"], 0.01, "packed_slot_semantically_unsuitable"],
     ["applied alias", ["Bread", "maple syrup"], 0.5, "packed_slot_unverified"],
+    ["added ingredient that passes packing", ["Bread", "chocolate syrup", "cucumber"], 0.99, undefined],
   ] as const)("classifies catalog toast with an %s", async (change, ingredients, score, code) => {
     const { ctx, candidate } = toastPackingFixture()
+    ctx.schedule.slots = ctx.schedule.slots.map((slot) => (slot.id === "snack1" ? { ...slot, dry: false } : slot))
+    ctx.customPolicies = [
+      { id: "dry-snacks", label: "Dry snacks", scope: "persistent", value: "School snacks must be dry." },
+    ]
+    candidate.policyOutcomes["dry-snacks"] = { outcome: "satisfied", rationale: "Both snacks are dry." }
     if (change === "applied alias") {
       ctx.profile.pantryBaseline = ctx.profile.pantryBaseline.filter((item) => item !== "chocolate syrup")
       candidate.grid.Mon.snack1 = {
@@ -918,21 +971,93 @@ describe("bounded meal-planning agent session", () => {
       candidate.grid.Mon.snack1 = { mealDefinitionId: "M1", ingredientChoices: ["cucumber"] }
     }
     const { client, evidence } = packingDecisions(score)
+    const decide = vi.fn<DecisionsClient["decide"]>().mockImplementation(async (input) => {
+      const { planCells } = firstPolicyEvidence(input.state)
+      const modifiedToast = planCells.find((cell) => cell.day === "Mon" && cell.slot === "snack1")
+      expect(modifiedToast).toMatchObject({ ingredients })
+      expect(modifiedToast).not.toHaveProperty("packedFood")
+      expect(planCells.find((cell) => cell.day === "Mon" && cell.slot === "snack2")).toMatchObject({
+        packedFood: { dry: true, suitable: true },
+      })
+      const response = await client.decide(input)
+      const { persistent_policy_0, persistent_policy_evidence_0 } = policyDecisionAnswers(
+        input.questions,
+        0.55,
+        "whether Mon snack1 is dry",
+      )
+      return {
+        ...response,
+        answers: { ...response.answers, persistent_policy_0, persistent_policy_evidence_0 },
+      }
+    })
+    const reasonCodes = code ? [code, "persistent_policy_outcome_unverified"] : ["persistent_policy_outcome_unverified"]
     const provider = providerWith(
       evaluateSelectionResponse(candidate),
       clarifyResponse({
         message: "Please choose a different snack.",
-        reasonCodes: [code],
+        reasonCodes,
         interaction: { kind: "reply" },
       }),
     )
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
       context: ctx,
-      easyBuyClassifier: createEasyBuyClassifier(client),
+      easyBuyClassifier: createEasyBuyClassifier({ decide }),
     })
 
     expect(evidence).toMatchObject([{ day: "Mon", slot: "snack1", dish: "Toast with Chocolate Syrup", ingredients }])
-    expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes: [code] })
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    if (evaluation?.role !== "tool") throw new Error("Missing evaluation")
+    const evaluationText = JSON.stringify(evaluation.output)
+    if (code) expect(evaluationText).toContain(code)
+    else {
+      expect(evaluationText).not.toContain("packed_slot_unverified")
+      expect(evaluationText).not.toContain("packed_slot_semantically_unsuitable")
+    }
+    expect(evaluation).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({
+              code: "persistent_policy_outcome_unverified",
+              day: "Mon",
+              slot: "snack1",
+              detail: expect.stringContaining("whether Mon snack1 is dry"),
+            }),
+          ]),
+        },
+      },
+    })
+    expect(result.terminal).toMatchObject({ kind: "needs_clarification", reasonCodes })
+  })
+
+  it("withholds proposed and provisional packing facts from policy evidence", () => {
+    const { ctx, candidate, toast } = toastPackingFixture()
+    ctx.provisionalMealDefinitions = [{ ...toast, id: "provisional-toast", status: "provisional" }]
+    const establishedSnack = ctx.profile.mealDefinitions?.[1]
+    if (!establishedSnack) throw new Error("Missing established snack")
+    const selections = [
+      { proposedMeal: { ...newPackedSnack.proposedMeal, suitableSlots: ["snack1"] } },
+      { provisionalMealId: "provisional-toast" },
+    ]
+    for (const selection of selections) {
+      const result = hydrateMealPlan(
+        {
+          ...candidate,
+          grid: { Mon: { snack1: selection, snack2: { mealDefinitionId: establishedSnack.id } } },
+        },
+        ctx,
+      )
+      expect(result.failures).toEqual([])
+      const meal = result.candidate?.grid.Mon.snack1
+      expect(meal).toBeDefined()
+      expect(result.packedFoodByCell.has(meal as MealCell)).toBe(false)
+      expect(result.packedFoodByCell.get(result.candidate?.grid.Mon.snack2 as MealCell)).toEqual({
+        suitable: true,
+        dry: true,
+      })
+    }
   })
 
   it("trusts a submitted revision replacement and classifies a retained packed cell", async () => {
@@ -1180,30 +1305,19 @@ describe("bounded meal-planning agent session", () => {
     let decisionCalls = 0
     let policyEvidence: unknown
     const decisions: DecisionsClient = {
-      async decide({ questions }) {
+      async decide({ questions, state }) {
         decisionCalls += 1
-        const policyQuestion = questions.persistent_policy_0
-        let policySupportedFromEvidence = false
-        if (policyQuestion?.type === "noul" && typeof policyQuestion.instructions !== "string") {
-          policyEvidence = policyQuestion.instructions
-          const cells = policyQuestion.instructions.planCells as { slot: string; priorNightPrep: boolean }[]
-          const priorWeekCells = policyQuestion.instructions.priorWeekPlanCells as {
-            day: string
-            slot: string
-            dish: string
-          }[]
-          policySupportedFromEvidence =
-            cells.filter((cell) => cell.slot.startsWith("snack")).every((cell) => !cell.priorNightPrep) &&
-            priorWeekCells.some((cell) => cell.day === "Mon" && cell.slot === "snack1" && cell.dish === "banana")
-        }
-        const answers = Object.fromEntries(
-          Object.keys(questions).map((id) => [
-            id,
-            {
-              type: "noul" as const,
-              noul: id === "persistent_policy_0" && !policySupportedFromEvidence ? 0.01 : 0.99,
-            },
-          ]),
+        const evidence = firstPolicyEvidence(state)
+        policyEvidence = evidence
+        const policySupportedFromEvidence =
+          evidence.planCells.filter((cell) => cell.slot.startsWith("snack")).every((cell) => !cell.priorNightPrep) &&
+          evidence.priorWeekPlanCells.some(
+            (cell) => cell.day === "Mon" && cell.slot === "snack1" && cell.dish === "banana",
+          )
+        const answers = policyDecisionAnswers(
+          questions,
+          policySupportedFromEvidence ? 0.99 : 0.01,
+          policySupportedFromEvidence ? undefined : "Mon snack1 uses prior-night prep",
         )
         return {
           id: "gen",
@@ -1317,6 +1431,492 @@ describe("bounded meal-planning agent session", () => {
     }
   })
 
+  it.each([
+    [
+      "morning cooking",
+      0.01,
+      "Mon snack1 has 5 minutes",
+      "persistent_policy_outcome_unsubstantiated",
+      "planned morning cooking",
+      true,
+    ],
+    [
+      "missing packing time",
+      0.55,
+      "how long Mon snack1 takes to pack",
+      "persistent_policy_outcome_unverified",
+      "takes to pack",
+      true,
+    ],
+    ["missing location", 0.55, undefined, "persistent_policy_outcome_unverified", "could not identify evidence", false],
+    [
+      "tomatoes purchase",
+      0.01,
+      "tomatoes as an easy buy",
+      "persistent_policy_outcome_unsubstantiated",
+      "tomatoes as an easy buy",
+      false,
+    ],
+    ["uncited purchase", 0.01, undefined, "persistent_policy_outcome_unverified", "could not identify evidence", false],
+  ] as const)("returns grounded policy feedback for %s", async (scenario, score, evidence, code, detail, localized) => {
+    const shopping = scenario === "tomatoes purchase" || scenario === "uncited purchase"
+    const policy = {
+      id: shopping ? "purchase-policy" : "dry-quick-snacks",
+      label: shopping ? "Shopping limits" : "Quick school snacks",
+      scope: "persistent" as const,
+      value: shopping
+        ? "Do not buy tomatoes this week."
+        : "School snacks should usually be dry, quick to pack, and not cooked that morning.",
+    }
+    const candidate = passingCandidate()
+    candidate.policyOutcomes[policy.id] = {
+      outcome: "satisfied",
+      rationale: shopping
+        ? "No tomatoes are on the shopping list."
+        : "No snacks are cooked that morning, and the snacks are dry and quick to pack.",
+    }
+    if (shopping) candidate.grid.Mon["home-lunch"] = cell("tomato rice", ["rice", "tomatoes"], "home-lunch")
+    if (scenario === "morning cooking") {
+      candidate.grid.Mon.snack1.dish = "crackers"
+      candidate.grid.Mon.snack1.cookMinutes = 5
+    }
+    const base = context({ customPolicies: [policy] })
+    const sessionContext = contextWithCandidateDefinitions(
+      {
+        ...base,
+        schedule: {
+          ...base.schedule,
+          slots: base.schedule.slots.map((slot) => (slot.id === "snack1" ? { ...slot, maxCookMinutes: 5 } : slot)),
+        },
+      },
+      candidate,
+    )
+    const decisions = policyDecisions(score, evidence)
+    const onPolicyVerification = vi.fn()
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        proposeResponse(proposeInput(candidate)),
+        clarifyResponse({
+          message: "Please clarify the plan.",
+          reasonCodes: [code],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions), onPolicyVerification },
+    )
+    expect(decisions.decide).toHaveBeenCalledTimes(1)
+    expect(result.decisionUsage).toEqual({ inputTokens: 5, outputTokens: 0, costUsd: 0.002 })
+    expect(onPolicyVerification).toHaveBeenCalledTimes(1)
+    expect(onPolicyVerification).toHaveBeenCalledWith(1, 1, expect.objectContaining({ score, choiceConfidence: 0.91 }))
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    const proposal = result.messages.find((message) => message.role === "tool" && message.name === "propose_plan")
+    if (evaluation?.role !== "tool" || proposal?.role !== "tool") throw new Error("Missing policy tool outputs")
+    expect(evaluation.output).toMatchObject({
+      ok: true,
+      output: {
+        pass: false,
+        failures: [
+          {
+            code,
+            detail: expect.stringContaining(detail),
+            ...(localized ? { day: "Mon", slot: "snack1" } : {}),
+          },
+        ],
+      },
+    })
+    const output = JSON.stringify(evaluation.output)
+    expect(output).toContain(policy.id)
+    expect(output).toContain(policy.label)
+    if (!localized) {
+      expect(output).not.toContain('"day":')
+      expect(output).not.toContain('"slot":')
+    }
+    if (scenario === "uncited purchase")
+      expect(evaluation.output).toMatchObject({
+        output: { failures: [{ detail: expect.not.stringContaining("tomatoes") }] },
+      })
+    expect(proposal.output).toMatchObject({ ok: false, rejectionCodes: [code] })
+    expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
+  it("uses exact revision selections for packing facts and preserves uncertainty for untouched cells", async () => {
+    const policy = {
+      id: "snack-policy",
+      label: "Dry school snacks",
+      scope: "persistent" as const,
+      value: "Pack dry snacks.",
+    }
+    const base = passingCandidate()
+    base.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "The snacks are dry." }
+    const feedback = { id: "edit-snack", text: "Use poha for Monday snack1.", scope: { day: "Mon", slot: "snack1" } }
+    const sessionContext = context({
+      customPolicies: [policy],
+      request: { kind: "revision", text: feedback.text },
+      feedbackItems: [feedback],
+      recentPlan: base.grid,
+    })
+    const patch = { grid: { Mon: { snack1: { mealDefinitionId: "fixture_poha_snack1" } } } }
+    const decisions = policyDecisions(0.55)
+    vi.mocked(decisions.decide).mockImplementationOnce(async ({ state, questions }) => {
+      const { planCells } = firstPolicyEvidence(state)
+      expect(planCells.find((cell) => cell.day === "Mon" && cell.slot === "snack1")).toMatchObject({
+        packedFood: { dry: true, suitable: true },
+      })
+      expect(planCells.find((cell) => cell.day === "Tue" && cell.slot === "snack1")).not.toHaveProperty("packedFood")
+      const choice = questions.persistent_policy_evidence_0
+      if (choice?.type !== "choice") throw new Error("Expected an evidence choice")
+      expect(Object.values(choice.criteria)).not.toContainEqual(expect.stringContaining("whether Mon snack1 is dry"))
+      return {
+        id: "gen",
+        model: "decisions",
+        provider: "OpenAI",
+        answers: policyDecisionAnswers(questions, 0.55, "whether Tue snack1 is dry"),
+        usage: { inputTokens: 5, outputTokens: 0, costUsd: 0.002 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluatePatchResponse(patch),
+        clarifyResponse({
+          message: "Is Tuesday's snack dry?",
+          reasonCodes: ["persistent_policy_outcome_unverified"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: feedback.text }],
+      { context: sessionContext, revisionBaseCandidate: base, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    if (evaluation?.role !== "tool") throw new Error("Missing policy evaluation")
+    expect(evaluation.output).toMatchObject({
+      ok: true,
+      output: {
+        failures: [
+          {
+            code: "persistent_policy_outcome_unverified",
+            day: "Tue",
+            slot: "snack1",
+            detail: expect.stringContaining("whether Tue snack1 is dry"),
+          },
+        ],
+      },
+    })
+  })
+
+  it("reclassifies repaired evidence after an unusable answer and counts returned usage once per request", async () => {
+    const policy = {
+      id: "purchase-policy",
+      label: "Shopping limits",
+      scope: "persistent" as const,
+      value: "Do not buy tomatoes.",
+    }
+    const repaired = passingCandidate()
+    repaired.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "Nothing needs buying." }
+    const candidate = structuredClone(repaired)
+    candidate.grid.Mon["home-lunch"] = cell("tomato rice", ["rice", "tomatoes"], "home-lunch")
+    const initial = contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate)
+    const sessionContext = {
+      ...initial,
+      profile: {
+        ...initial.profile,
+        mealDefinitions: [...(initial.profile.mealDefinitions ?? []), fixtureDefinition("paratha", "home-lunch")],
+      },
+    }
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    const usage = { inputTokens: 5, outputTokens: 0, costUsd: 0.002 }
+    decide
+      .mockImplementationOnce(async ({ questions }) => ({
+        id: "missing-primary",
+        model: "decisions",
+        provider: "OpenAI",
+        answers: policyDecisionAnswers(questions, undefined),
+        usage,
+      }))
+      .mockImplementationOnce(async ({ questions }) => ({
+        id: "contradicted",
+        model: "decisions",
+        provider: "OpenAI",
+        answers: policyDecisionAnswers(questions, 0.01, "tomatoes as an easy buy"),
+        usage,
+      }))
+    const onPolicyVerification = vi.fn()
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        evaluateResponse(repaired),
+        proposeResponse(proposeInput(repaired)),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions), onPolicyVerification },
+    )
+    expect(result.terminal?.kind).toBe("propose_plan")
+    expect(decide).toHaveBeenCalledTimes(3)
+    expect(result.decisionUsage).toEqual({ inputTokens: 15, outputTokens: 0, costUsd: 0.006 })
+    expect(onPolicyVerification.mock.calls.map(([batch, , diagnostic]) => [batch, diagnostic.verdict])).toEqual([
+      [1, "verifier-error"],
+      [2, "contradicted"],
+      [3, "supported"],
+    ])
+  })
+
+  it("retains a valid policy contradiction while retrying only a failed policy", async () => {
+    const candidate = passingCandidate()
+    const policies = [
+      { id: "first", label: "First", scope: "persistent" as const, value: "Avoid morning cooking." },
+      { id: "second", label: "Second", scope: "persistent" as const, value: "Keep meals simple." },
+    ]
+    for (const policy of policies) candidate.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "Done." }
+    const sessionContext = contextWithCandidateDefinitions(context({ customPolicies: policies }), candidate)
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.01, "morning cooking")
+      delete answers.persistent_policy_1
+      return {
+        id: "mixed",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        clarifyResponse({
+          message: "Please clarify.",
+          reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    const retryQuestions = decide.mock.calls[1][0].questions
+    expect(Object.keys(retryQuestions).filter((key) => key.startsWith("persistent_policy_"))).toEqual([
+      "persistent_policy_0",
+      "persistent_policy_evidence_0",
+    ])
+    expect(decide.mock.calls[1][0].state).toMatchObject({
+      policyEvidence: { persistent_policy_0: { policyId: "second" } },
+    })
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[1]).toMatchObject({
+      output: {
+        output: {
+          failures: [{ code: "persistent_policy_outcome_unsubstantiated", detail: expect.stringContaining("First") }],
+        },
+      },
+    })
+  })
+
+  it("retains a typed rule verdict while retrying an unavailable legacy policy", async () => {
+    const candidate = passingCandidate()
+    const policies = [
+      {
+        id: "typed",
+        label: "Typed",
+        scope: "persistent" as const,
+        value: "Reference",
+        rules: [
+          {
+            id: "rule",
+            type: "free-form" as const,
+            instruction: "Keep meals simple",
+            onFailure: "block" as const,
+            onUncertainty: "block" as const,
+            onTradeOff: "warn" as const,
+          },
+        ],
+      },
+      { id: "legacy", label: "Legacy", scope: "persistent" as const, value: "Avoid morning cooking." },
+    ]
+    candidate.policyOutcomes["typed/rule"] = { outcome: "satisfied", rationale: "Simple." }
+    candidate.policyOutcomes.legacy = { outcome: "satisfied", rationale: "Done." }
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.99)
+      answers.persistent_policy_0 = { type: "choice", choice: "contradicted", probabilities: { contradicted: 0.99 } }
+      delete answers.persistent_policy_1
+      return {
+        id: "mixed",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        clarifyResponse({
+          message: "Please clarify.",
+          reasonCodes: ["persistent_policy_outcome_unsubstantiated"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      {
+        context: contextWithCandidateDefinitions(context({ customPolicies: policies }), candidate),
+        easyBuyClassifier: createEasyBuyClassifier(decisions),
+      },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(decide.mock.calls[1][0].state).toMatchObject({
+      policyEvidence: { persistent_policy_0: { policyId: "legacy" } },
+    })
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[1]).toMatchObject({
+      output: {
+        output: {
+          policyRuleResults: expect.arrayContaining([
+            expect.objectContaining({
+              policyId: "typed",
+              ruleId: "rule",
+              verdict: "contradicted",
+              disposition: "block",
+            }),
+          ]),
+        },
+      },
+    })
+  })
+
+  it("uses a later valid policy verdict when returning to an earlier cached batch", async () => {
+    const candidate = passingCandidate()
+    const policies = ["first", "second"].map((id) => ({
+      id,
+      label: id,
+      scope: "persistent" as const,
+      value: "Keep meals simple.",
+    }))
+    candidate.policyOutcomes = Object.fromEntries(
+      policies.map(({ id }) => [id, { outcome: "satisfied", rationale: "Done." }]),
+    )
+    const changed = structuredClone(candidate)
+    changed.policyOutcomes.second.rationale = "Still simple."
+    const sessionContext = contextWithCandidateDefinitions(context({ customPolicies: policies }), candidate)
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => ({
+      id: "missing-first",
+      model: "decisions",
+      provider: "OpenAI",
+      answers: policyDecisionAnswers(questions, undefined),
+      usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+    }))
+    const result = await runMealPlanningAgentSession(
+      providerWith(evaluateResponse(candidate), evaluateResponse(changed), proposeResponse(proposeInput(candidate))),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(result.terminal?.kind).toBe("propose_plan")
+  })
+
+  it("retries unanswered packing and policy checks without rechecking a valid policy", async () => {
+    const { ctx, candidate, toast } = toastPackingFixture()
+    ctx.provisionalMealDefinitions = [{ ...toast, id: "saved-toast", status: "provisional" }]
+    const policies = ["first", "second"].map((id) => ({
+      id,
+      label: id,
+      scope: "persistent" as const,
+      value: "Keep meals simple.",
+    }))
+    ctx.customPolicies = policies
+    candidate.policyOutcomes = Object.fromEntries(
+      policies.map(({ id }) => [id, { outcome: "satisfied", rationale: "Done." }]),
+    )
+    candidate.grid.Mon.snack1 = { provisionalMealId: "P1" }
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.99)
+      delete answers.packed_meal_0
+      delete answers.persistent_policy_1
+      return {
+        id: "partial",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateSelectionResponse(candidate),
+        evaluateSelectionResponse(candidate),
+        proposeResponse({ candidate: mealPlanSelectionCandidateToWire(candidate) }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: ctx, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(Object.keys(decide.mock.calls[1][0].questions)).toEqual([
+      "packed_meal_0",
+      "persistent_policy_0",
+      "persistent_policy_evidence_0",
+    ])
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[0]).toMatchObject({
+      output: {
+        output: {
+          pass: false,
+          failures: expect.arrayContaining([
+            { code: "packed_slot_unverified", detail: expect.any(String), day: "Mon", slot: "snack1" },
+          ]),
+        },
+      },
+    })
+    expect(evaluations[1]).toMatchObject({ output: { output: { pass: true } } })
+    expect(result.terminal?.kind).toBe("propose_plan")
+  })
+
+  it("skips policy verification when a deterministic hard exclusion fails", async () => {
+    const candidate = passingCandidate()
+    candidate.policyOutcomes.snacks = { outcome: "satisfied", rationale: "Snacks are dry." }
+    const sessionContext = context({
+      profile: { ...context().profile, dietaryExclusions: ["wheat flour"] },
+      customPolicies: [{ id: "snacks", label: "Snacks", scope: "persistent", value: "Serve dry snacks." }],
+    })
+    const decisions = policyDecisions(0.99)
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        proposeResponse(proposeInput(candidate)),
+        clarifyResponse({
+          message: "Please choose a wheat-free option.",
+          reasonCodes: ["hard_exclusion"],
+          interaction: { kind: "reply" },
+        }),
+      ),
+      [{ role: "user", text: "plan" }],
+      { context: sessionContext, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decisions.decide).not.toHaveBeenCalled()
+    const proposal = result.messages.find((message) => message.role === "tool" && message.name === "propose_plan")
+    if (proposal?.role !== "tool") throw new Error("Missing proposal output")
+    expect(proposal.output).toMatchObject({ ok: false, rejectionCodes: ["hard_exclusion"] })
+  })
+
   it("does not reuse a persistent-policy verdict after prior-week snack evidence changes", async () => {
     const candidate = passingCandidate()
     const policy = {
@@ -1338,17 +1938,16 @@ describe("bounded meal-planning agent session", () => {
     )
     const priorWeekSnacks: string[][] = []
     const decisions: DecisionsClient = {
-      async decide({ questions }) {
-        const question = questions.persistent_policy_0
-        const evidence =
-          question?.type === "noul" && typeof question.instructions !== "string" ? question.instructions : undefined
-        const priorCells = evidence?.priorWeekPlanCells as { day: string; slot: string; dish: string }[] | undefined
-        priorWeekSnacks.push(priorCells?.filter((cell) => cell.slot.startsWith("snack")).map((cell) => cell.dish) ?? [])
+      async decide({ questions, state }) {
+        const { priorWeekPlanCells } = firstPolicyEvidence(state)
+        priorWeekSnacks.push(
+          priorWeekPlanCells.filter((cell) => cell.slot.startsWith("snack")).map((cell) => cell.dish),
+        )
         return {
           id: "gen",
           model: "openai/gpt-6-luna-decisions",
           provider: "OpenAI",
-          answers: Object.fromEntries(Object.keys(questions).map((id) => [id, { type: "noul" as const, noul: 0.99 }])),
+          answers: policyDecisionAnswers(questions, 0.99),
           usage: { inputTokens: 5, outputTokens: 0, costUsd: 0.002 },
         }
       },
@@ -1663,14 +2262,16 @@ describe("bounded meal-planning agent session", () => {
     expect(output).not.toContain("packed_slot_unverified")
   })
 
-  it("blocks a proposal when a persistent-policy outcome cannot be verified", async () => {
-    let decisionCalls = 0
-    const decisions: DecisionsClient = {
-      async decide() {
-        decisionCalls += 1
-        throw new Error("Decisions endpoint unavailable")
-      },
-    }
+  it.each([
+    ["network failure", undefined, "request-failure", "the verifier was unavailable"],
+    ["invalid JSON", "<private provider payload>", "protocol-error", "the verifier returned no usable verdict"],
+    ["null JSON", "null", "protocol-error", "the verifier returned no usable verdict"],
+  ] as const)("blocks a proposal and retries after %s from Decisions", async (_, body, failure, explanation) => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (body === undefined) throw new TypeError("Decisions network failure")
+      return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } })
+    })
+    onTestFinished(() => fetch.mockRestore())
     const policy = {
       id: "snack-policy",
       label: "Dry school snacks",
@@ -1681,46 +2282,53 @@ describe("bounded meal-planning agent session", () => {
     candidate.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "The planned snacks are dry." }
     const clarification = clarifyResponse({
       message: "I could not verify the dry-snack policy claim. Please review the plan.",
-      reasonCodes: ["persistent_policy_outcome_unverified"],
+      reasonCodes: ["persistent_policy_verifier_error"],
       interaction: { kind: "reply" },
     })
     const responses = [evaluateResponse(candidate), proposeResponse(proposeInput(candidate))]
     const provider: ToolProviderClient = {
       generate: vi.fn().mockImplementation(async () => responses.shift() ?? clarification),
     }
+    const onPolicyVerification = vi.fn()
     const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], {
       context: contextWithCandidateDefinitions(context({ customPolicies: [policy] }), candidate),
-      easyBuyClassifier: createEasyBuyClassifier(decisions),
+      easyBuyClassifier: createEasyBuyClassifier(createOpenRouterDecisionsClient("test-key")),
+      onPolicyVerification,
     })
-    expect(decisionCalls).toBe(2)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(onPolicyVerification.mock.calls).toEqual(
+      [1, 2].map((batch) => [batch, 1, { verdict: "verifier-error", reason: failure }]),
+    )
+    expect(result.decisionUsage).toEqual({ inputTokens: 0, outputTokens: 0, costUsd: 0 })
     expect(result.terminal).toMatchObject({
       kind: "needs_clarification",
-      reasonCodes: ["persistent_policy_outcome_unverified"],
+      reasonCodes: ["persistent_policy_verifier_error"],
     })
     const evaluationMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
     )
-    if (evaluationMessage?.role === "tool")
-      expect(evaluationMessage.output).toMatchObject({
-        ok: true,
-        output: {
-          failures: expect.arrayContaining([
-            expect.objectContaining({
-              code: "persistent_policy_outcome_unverified",
-              detail: expect.stringContaining(policy.id),
-            }),
-          ]),
-        },
-      })
+    if (evaluationMessage?.role !== "tool") throw new Error("Missing policy evaluation")
+    expect(evaluationMessage.output).toMatchObject({
+      ok: true,
+      output: {
+        failures: expect.arrayContaining([
+          expect.objectContaining({
+            code: "persistent_policy_verifier_error",
+            detail: expect.stringContaining(`${explanation} (policy id: ${policy.id})`),
+          }),
+        ]),
+      },
+    })
+    expect(JSON.stringify(evaluationMessage.output)).not.toContain("private provider payload")
     const proposalMessage = result.messages.find(
       (message) => message.role === "tool" && message.name === "propose_plan",
     )
-    if (proposalMessage?.role === "tool")
-      expect(proposalMessage.output).toMatchObject({
-        ok: false,
-        category: "invalid-state",
-        rejectionCodes: ["persistent_policy_outcome_unverified"],
-      })
+    if (proposalMessage?.role !== "tool") throw new Error("Missing proposal rejection")
+    expect(proposalMessage.output).toMatchObject({
+      ok: false,
+      category: "invalid-state",
+      rejectionCodes: ["persistent_policy_verifier_error"],
+    })
   })
 
   it("requires needs_clarification to include every evaluator failure", async () => {
@@ -2322,6 +2930,58 @@ describe("bounded meal-planning agent session", () => {
     }
   })
 
+  it("retries unavailable easy-buy and scoped feedback answers while retaining a valid policy", async () => {
+    const candidate = passingCandidate()
+    candidate.grid.Wed["home-lunch"] = cell("poha", ["rice", "spinach"], "home-lunch")
+    candidate.easyBuys = ["spinach"]
+    candidate.policyOutcomes.simple = { outcome: "satisfied", rationale: "Done." }
+    const feedback = { id: "shopping", text: "Keep spinach on the list", scope: { day: "Wed", slot: "home-lunch" } }
+    const base = passingCandidate()
+    const ctx = contextWithCandidateDefinitions(
+      context({
+        request: { kind: "revision", text: feedback.text },
+        feedbackItems: [feedback],
+        recentPlan: base.grid,
+        feedbackReferencePlan: base.grid,
+        feedbackReferenceEasyBuys: ["spinach"],
+        customPolicies: [{ id: "simple", label: "Simple", scope: "persistent", value: "Keep meals simple." }],
+        profile: { ...context().profile, pantryBaseline: ["wheat flour", "rice"] },
+      }),
+      candidate,
+    )
+    const decisions = policyDecisions(0.99)
+    const decide = vi.mocked(decisions.decide)
+    decide.mockImplementationOnce(async ({ questions }) => {
+      const answers = policyDecisionAnswers(questions, 0.99)
+      answers.easy_buy_0 = { type: "noul", noul: Number.NaN }
+      delete answers.feedback_0
+      return {
+        id: "partial",
+        model: "decisions",
+        provider: "OpenAI",
+        answers,
+        usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+      }
+    })
+    const result = await runMealPlanningAgentSession(
+      providerWith(
+        evaluateResponse(candidate),
+        evaluateResponse(candidate),
+        clarifyResponse({ message: "Clarify", reasonCodes: ["unaddressed_feedback"], interaction: { kind: "reply" } }),
+      ),
+      [{ role: "user", text: feedback.text }],
+      { context: ctx, easyBuyClassifier: createEasyBuyClassifier(decisions) },
+    )
+    expect(decide).toHaveBeenCalledTimes(2)
+    expect(Object.keys(decide.mock.calls[1][0].questions)).toEqual(["easy_buy_0", "feedback_0"])
+    const evaluations = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(evaluations[0]).toMatchObject({ output: { output: { pass: false } } })
+    expect(evaluations[1]).toMatchObject({ output: { output: { pass: true } } })
+    expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
   it("rejects propose_plan when a submitted feedback item alters the authoritative item", async () => {
     const raw = [{ id: "tg-1", text: "Wed lunch: too oily" }]
     const provider = providerWith(
@@ -2742,9 +3402,11 @@ describe("bounded meal-planning agent session", () => {
     if (!bananaReference) throw new Error("missing catalog-approved banana snack reference")
     const patch = { grid: { Mon: { snack1: { mealDefinitionId: bananaReference } } } }
     let capturedQuestions: Record<string, { type: string; instructions: unknown; criteria: unknown }> = {}
+    let capturedPolicyEvidence: Record<string, { policyId: string }> = {}
     const decisions: DecisionsClient = {
-      async decide({ questions }) {
+      async decide({ questions, state }) {
         capturedQuestions = questions as typeof capturedQuestions
+        capturedPolicyEvidence = (state as { policyEvidence?: typeof capturedPolicyEvidence }).policyEvidence ?? {}
         return {
           id: "gen",
           model: "openai/gpt-6-luna-decisions",
@@ -2784,29 +3446,19 @@ describe("bounded meal-planning agent session", () => {
       "cheat-day",
     ])
       expect(
-        Object.values(capturedQuestions).some(
-          (question) =>
-            question.type === "noul" &&
-            question.instructions &&
-            typeof question.instructions === "object" &&
-            (question.instructions as { policyId?: string }).policyId === policyId,
+        Object.entries(capturedPolicyEvidence).some(
+          ([id, evidence]) => evidence.policyId === policyId && capturedQuestions[id]?.type === "noul",
         ),
       ).toBe(true)
-    const fridayCheck = Object.values(capturedQuestions).find(
-      (question) =>
-        question.type === "noul" &&
-        question.instructions &&
-        typeof question.instructions === "object" &&
-        (question.instructions as { policyId?: string }).policyId === "cheat-day",
-    )
-    expect(fridayCheck?.instructions).toMatchObject({
+    const fridayEntry = Object.entries(capturedPolicyEvidence).find(([, evidence]) => evidence.policyId === "cheat-day")
+    if (!fridayEntry) throw new Error("missing Friday policy evidence")
+    const [fridayId, fridayEvidence] = fridayEntry
+    expect(fridayEvidence).toMatchObject({
       rationale: "Friday's treat remains optional. The rest of the week stayed healthy and nutritious.",
       policy: policies.find((policy) => policy.id === "cheat-day")?.value,
     })
-    if (!fridayCheck) throw new Error("missing Friday policy check")
-    expect((fridayCheck.instructions as { question: string }).question).toContain(
-      "Ignore rationale claims unrelated to the current policy",
-    )
+    const fridayCheck = capturedQuestions[fridayId]
+    expect(fridayCheck?.instructions).toContain("Ignore rationale claims unrelated to the current policy")
     expect(fridayCheck?.criteria).toMatchObject({
       false: expect.stringContaining("Do not reject for unrelated or stale rationale claims"),
     })
@@ -2839,9 +3491,15 @@ describe("bounded meal-planning agent session", () => {
     ]
     const profile = {
       ...context().profile,
-      ...(violation === "hard exclusion" ? { dietaryExclusions: ["banana"] } : {}),
+      ...(violation === "hard exclusion"
+        ? { dietaryExclusions: ["banana"] }
+        : {
+            mealDefinitions: FIXTURE_DEFINITIONS.map((meal) =>
+              meal.id === "fixture_banana_snack1" ? fixtureDefinition("banana", "snack1", ["banana"], 5) : meal,
+            ),
+          }),
     }
-    const ctx = context({
+    const baseContext = context({
       request: { kind: "revision", text: feedback[0].text },
       feedbackItems: feedback,
       recentPlan: base.grid,
@@ -2850,35 +3508,17 @@ describe("bounded meal-planning agent session", () => {
       profile,
       weeklyInventory: { items: [{ name: "banana", status: "available" }], notes: [] },
     })
+    const ctx = {
+      ...baseContext,
+      schedule: {
+        ...baseContext.schedule,
+        slots: baseContext.schedule.slots.map((slot) => (slot.id === "snack1" ? { ...slot, maxCookMinutes: 5 } : slot)),
+      },
+    }
     const bananaReference = mealSessionReferences(ctx).byId.get("fixture_banana_snack1")
     if (!bananaReference) throw new Error("missing catalog-approved banana snack reference")
     const patch = { grid: { Mon: { snack1: { mealDefinitionId: bananaReference } } } }
-    let rejected = false
-    const decisions: DecisionsClient = {
-      async decide({ questions }) {
-        return {
-          id: "gen",
-          model: "openai/gpt-6-luna-decisions",
-          provider: "OpenAI",
-          answers: Object.fromEntries(
-            Object.entries(questions).map(([id, question]) => [
-              id,
-              {
-                type: "noul" as const,
-                noul:
-                  violation === "dry/quick policy" &&
-                  question.type === "noul" &&
-                  typeof question.instructions !== "string" &&
-                  question.instructions.policyId === "snack-policy"
-                    ? 0.01
-                    : 0.99,
-              },
-            ]),
-          ),
-          usage: { inputTokens: 8, outputTokens: 2, costUsd: 0.003 },
-        }
-      },
-    }
+    const decisions = violation === "dry/quick policy" ? policyDecisions(0.01, "Mon snack1") : policyDecisions(0.99)
     const result = await runMealPlanningAgentSession(
       providerWith(
         evaluatePatchResponse(patch),
@@ -2898,7 +3538,7 @@ describe("bounded meal-planning agent session", () => {
         easyBuyClassifier: createEasyBuyClassifier(decisions),
       },
     )
-    rejected = result.toolExecutions.some(
+    const rejected = result.toolExecutions.some(
       (execution) => execution.tool === "propose_plan" && execution.outcome === "failed",
     )
     expect(rejected).toBe(true)

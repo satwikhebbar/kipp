@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { createEasyBuyClassifier } from "../meal-planning/easy-buy-classifier"
-import type { ToolProviderRequestEvent } from "../providers/llm"
+import { ToolProviderProtocolError, type ToolProviderRequestEvent, ToolProviderTimeoutError } from "../providers/llm"
 import { createOpenRouterDecisionsClient } from "../providers/openrouter-decisions"
 
 const mockFetch = vi.hoisted(() => vi.fn())
@@ -106,6 +106,50 @@ describe("OpenRouter Decisions client", () => {
     await expect(client.decide({ state: "policy", questions: NOUL_QUESTIONS })).rejects.toThrow(
       "OpenRouter Decisions returned no answers",
     )
+  })
+
+  it.each([
+    "<html>unexpected response</html>",
+    "null",
+    "[]",
+  ])("reports malformed 200 responses as protocol failures", async (body) => {
+    mockFetch.mockResolvedValueOnce(new Response(body))
+    const events: ToolProviderRequestEvent[] = []
+    const client = createOpenRouterDecisionsClient("key", undefined, { onRequestEvent: (event) => events.push(event) })
+    await expect(client.decide({ state: "policy", questions: NOUL_QUESTIONS })).rejects.toBeInstanceOf(
+      ToolProviderProtocolError,
+    )
+    expect(events.at(-1)).toMatchObject({ phase: "failed", status: 200, failureCategory: "protocol-error" })
+  })
+
+  it("preserves transport errors while reading a successful response body", async () => {
+    const failure = new TypeError("connection reset")
+    mockFetch.mockResolvedValueOnce(
+      new Response(new ReadableStream({ start: (controller) => controller.error(failure) })),
+    )
+    const client = createOpenRouterDecisionsClient("key")
+    await expect(client.decide({ state: "policy", questions: NOUL_QUESTIONS })).rejects.toBe(failure)
+  })
+
+  it("preserves timeouts while reading a successful response body", async () => {
+    mockFetch.mockImplementationOnce(async (_url, init: RequestInit) => ({
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          init.signal?.throwIfAborted()
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true })
+        }),
+    }))
+    const events: ToolProviderRequestEvent[] = []
+    const client = createOpenRouterDecisionsClient("key", undefined, {
+      requestTimeoutMs: 20,
+      onRequestEvent: (event) => events.push(event),
+    })
+    await expect(client.decide({ state: "policy", questions: NOUL_QUESTIONS })).rejects.toBeInstanceOf(
+      ToolProviderTimeoutError,
+    )
+    expect(events.at(-1)).toMatchObject({ phase: "failed", status: 200, failureCategory: "timeout" })
   })
 
   it("treats a non-record answers container as a protocol error", async () => {
