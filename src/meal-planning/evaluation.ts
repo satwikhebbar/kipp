@@ -134,7 +134,7 @@ function cellsIn(grid: MealGrid): GridCellRef[] {
 }
 
 /** True when two cells are structurally identical (dish, vegetarian flag, items, cook minutes, prep flag). */
-function cellsEqual(a: MealCell, b: MealCell): boolean {
+export function cellsEqual(a: MealCell, b: MealCell): boolean {
   return (
     a.dish === b.dish &&
     a.vegetarian === b.vegetarian &&

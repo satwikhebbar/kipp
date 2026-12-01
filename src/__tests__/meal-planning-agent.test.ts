@@ -5,10 +5,14 @@ import {
   mealPlanSelectionCandidateToWire,
   mealPlanSelectionPatchToWire,
 } from "../agent/meal-planning"
-import { MEAL_PLANNING_AGENT_PROMPT, runMealPlanningAgentSession } from "../agent/meal-planning-session"
+import {
+  compareEvaluations,
+  MEAL_PLANNING_AGENT_PROMPT,
+  runMealPlanningAgentSession,
+} from "../agent/meal-planning-session"
 import { loadScenarios } from "../meal-planning/corpus/load"
 import { createEasyBuyClassifier } from "../meal-planning/easy-buy-classifier"
-import { evaluateMealPlan } from "../meal-planning/evaluation"
+import { evaluateMealPlan, evaluateMealPlanSelectionPatch } from "../meal-planning/evaluation"
 import { hydrateMealPlan } from "../meal-planning/hydration"
 import { mealSessionReferences, resolveMealSessionReferences } from "../meal-planning/session-references"
 import type {
@@ -395,7 +399,318 @@ function noPaneerRevision() {
   return { base, candidate, feedback, context: ctx }
 }
 
+describe("evaluation comparisons", () => {
+  it("retains long identifiers, prioritizes failure coordinates, and trims by byte size", () => {
+    const prefix = "x".repeat(50)
+    const firstId = `${prefix}a`
+    const secondId = `${prefix}b`
+    const failedSlot = `${"z".repeat(63)}f`
+    const original = passingCandidate()
+    original.grid = { Mon: {} }
+    for (let index = 0; index < 9; index++) {
+      original.grid.Mon[`slot-${index}`] = cell("a".repeat(60), ["rice"], "breakfast")
+    }
+    original.grid.Mon[failedSlot] = cell("a".repeat(60), ["rice"], "breakfast")
+    original.policyOutcomes = {
+      [firstId]: { outcome: "satisfied", rationale: "old" },
+      [secondId]: { outcome: "satisfied", rationale: "old" },
+    }
+    const changed = structuredClone(original)
+    for (const meal of Object.values(changed.grid.Mon)) meal.dish = "b".repeat(60)
+    changed.policyOutcomes[firstId].rationale = "new"
+    changed.policyOutcomes[secondId].rationale = "new"
+    const evaluation = {
+      pass: false,
+      failures: [{ code: "slot_unsuitable" as const, day: "Mon", slot: failedSlot, detail: "failed" }],
+      measurements: {
+        morningCookByDay: {},
+        morningCookMax: 0,
+        priorNightPrepByDay: {},
+        priorNightPrepMax: 0,
+        dishRepeatCount: 0,
+        dishRepeats: [],
+        inventoryUsed: [],
+        easyBuyCount: 0,
+      },
+    }
+    const selection = (candidate: MealPlanCandidate) => ({
+      candidate,
+      evaluation,
+      failures: [],
+      catalogApprovedPackedCells: new Set<string>(),
+      packedFoodByCell: new Map(),
+      provisionalMealDefinitions: [],
+    })
+    const result = compareEvaluations(selection(original), selection(changed))
+    expect(result).toMatchObject({
+      changedCells: 10,
+      changedPolicies: 2,
+      cells: expect.arrayContaining([expect.objectContaining({ slot: failedSlot })]),
+      truncated: true,
+    })
+    if (!result || !("cells" in result)) throw new Error("missing comparison")
+    expect(result.cells[0].slot).toBe(failedSlot)
+    expect(result.cells.length).toBeLessThan(8)
+    expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(1200)
+    changed.grid = structuredClone(original.grid)
+    const small = compareEvaluations(selection(original), selection(changed))
+    expect(small).toMatchObject({ policies: [{ policyId: firstId }, { policyId: secondId }] })
+    changed.grid.Mon[firstId] = cell("one", ["rice"], "breakfast")
+    changed.grid.Mon[secondId] = cell("two", ["rice"], "breakfast")
+    expect(compareEvaluations(selection(original), selection(changed))).toMatchObject({
+      cells: expect.arrayContaining([
+        expect.objectContaining({ slot: firstId }),
+        expect.objectContaining({ slot: secondId }),
+      ]),
+    })
+  })
+
+  it("compares revision patches against the same active plan", () => {
+    const base = passingCandidate()
+    const ctx = context({ request: { kind: "revision", text: "revise" }, recentPlan: base.grid })
+    const first = evaluateMealPlanSelectionPatch(
+      { grid: { Mon: { breakfast: { mealDefinitionId: "fixture_poha_breakfast" } } } },
+      base,
+      ctx,
+    )
+    const second = evaluateMealPlanSelectionPatch(
+      { grid: { Tue: { breakfast: { mealDefinitionId: "fixture_idli_breakfast" } } } },
+      base,
+      ctx,
+    )
+    expect(compareEvaluations(first, second)).toMatchObject({
+      changedCells: 2,
+      cells: expect.arrayContaining([
+        expect.objectContaining({ day: "Mon", slot: "breakfast", before: "poha", after: "paratha" }),
+        expect.objectContaining({ day: "Tue", slot: "breakfast", before: "paratha", after: "idli" }),
+      ]),
+    })
+  })
+
+  it("bounds broad changes and reports packing evidence and policy rationale changes", () => {
+    const candidate = passingCandidate()
+    const next = structuredClone(candidate)
+    for (const slots of Object.values(next.grid)) {
+      for (const meal of Object.values(slots)) meal.dish = "a different meal"
+    }
+    next.policyOutcomes.example = { outcome: "satisfied", rationale: "new" }
+    const evaluation = {
+      pass: false,
+      failures: [],
+      measurements: {
+        morningCookByDay: {},
+        morningCookMax: 0,
+        priorNightPrepByDay: {},
+        priorNightPrepMax: 0,
+        dishRepeatCount: 0,
+        dishRepeats: [],
+        inventoryUsed: [],
+        easyBuyCount: 0,
+      },
+    }
+    const selection = (plan: MealPlanCandidate, packed: string[] = []) => ({
+      candidate: plan,
+      evaluation,
+      failures: [],
+      catalogApprovedPackedCells: new Set(packed),
+      packedFoodByCell: new Map(),
+      provisionalMealDefinitions: [],
+    })
+    const broad = compareEvaluations(selection(candidate), selection(next))
+    expect(broad).toMatchObject({ changedCells: 30, changedPolicies: 1, truncated: true })
+    expect(new TextEncoder().encode(JSON.stringify(broad)).length).toBeLessThanOrEqual(1200)
+    const same = structuredClone(candidate)
+    same.policyOutcomes.example = { outcome: "satisfied", rationale: "old" }
+    const revised = structuredClone(same)
+    revised.policyOutcomes.example.rationale = "new"
+    expect(compareEvaluations(selection(same), selection(revised, ["Mon\u0000snack1"]))).toMatchObject({
+      changedCells: 1,
+      changedPolicies: 1,
+      cells: [{ day: "Mon", slot: "snack1", fields: ["packingEvidence"] }],
+      policies: [{ policyId: "example", change: "rationale" }],
+    })
+  })
+})
+
 describe("bounded meal-planning agent session", () => {
+  it("compares each hydrated evaluation with the latest candidate after a hydration failure", async () => {
+    const first = passingCandidate()
+    const changed = structuredClone(first)
+    changed.grid.Mon.breakfast = cell("poha", ["rice"], "breakfast")
+    const invalid = selectionCandidate(changed)
+    invalid.grid.Mon.breakfast = { mealDefinitionId: "missing" }
+    const provider = providerWith(
+      evaluateResponse(first),
+      evaluateSelectionResponse(invalid),
+      evaluateResponse(changed),
+      evaluateResponse(first),
+      clarifyResponse({
+        message: "What cooking capacity is available?",
+        reasonCodes: ["morning_capacity_exceeded"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const ctx = context()
+    ctx.profile.morningCookingBudgetMinutes = 0
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], { context: ctx })
+    const outputs = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(outputs).toHaveLength(4)
+    expect(outputs[0]).toMatchObject({ output: { ok: true, output: { pass: false } } })
+    expect(outputs[0]).not.toMatchObject({ output: { output: { comparison: expect.anything() } } })
+    expect(outputs[1]).toMatchObject({ output: { output: { comparison: { status: "unavailable" } } } })
+    expect(outputs[2]).toMatchObject({
+      output: {
+        output: {
+          comparison: { changedCells: 1, cells: [{ day: "Mon", slot: "breakfast", before: "paratha", after: "poha" }] },
+        },
+      },
+    })
+    expect(outputs[3]).toMatchObject({
+      output: { output: { comparison: { changedCells: 1, cells: [{ before: "poha", after: "paratha" }] } } },
+    })
+  })
+
+  it("repairs a focused failure after rejected and identical calls, detecting a new whole-day failure", async () => {
+    const base = passingCandidate()
+    const incomplete = selectionCandidate(base)
+    delete incomplete.grid.Mon.breakfast
+    const excessive = structuredClone(incomplete)
+    excessive.grid.Mon.breakfast = { mealDefinitionId: "fixture_slow_breakfast" }
+    const repaired = selectionCandidate(base)
+    const ctx = context()
+    ctx.profile.mealDefinitions = [
+      ...(ctx.profile.mealDefinitions ?? []),
+      fixtureDefinition("slow", "breakfast", ["rice"], 30),
+    ]
+    const provider = providerWith(
+      evaluateSelectionResponse(incomplete),
+      { toolCalls: [call("bad", "evaluate_meal_plan", {})], usage: { inputTokens: 0, outputTokens: 0 } },
+      evaluateSelectionResponse(incomplete),
+      evaluateSelectionResponse(excessive),
+      evaluateSelectionResponse(repaired),
+      proposeResponse({ candidate: mealPlanSelectionCandidateToWire(repaired) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], { context: ctx })
+    const outputs = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(outputs).toHaveLength(5)
+    expect(outputs[0]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "missing_slot", day: "Mon", slot: "breakfast" }),
+          ]),
+        },
+      },
+    })
+    expect(outputs[1]).toMatchObject({ output: { ok: false, category: "invalid-input" } })
+    expect(outputs[2]).toMatchObject({ output: { output: { comparison: { changedCells: 0, changedPolicies: 0 } } } })
+    expect(outputs[3]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([
+            expect.objectContaining({ code: "morning_capacity_exceeded", day: "Mon" }),
+          ]),
+          comparison: { changedCells: 1 },
+        },
+      },
+    })
+    expect(outputs[4]).toMatchObject({
+      output: {
+        output: {
+          pass: true,
+          comparison: { changedCells: 1, cells: [expect.objectContaining({ before: "slow", after: "paratha" })] },
+        },
+      },
+    })
+    expect(result.terminal).toMatchObject({ kind: "propose_plan", evaluation: { pass: true } })
+  })
+
+  it("compares revision tool calls with inherited policies and semantic failures", async () => {
+    const base = passingCandidate()
+    const policy = {
+      id: "snack-policy",
+      label: "Quick snacks",
+      scope: "persistent" as const,
+      value: "Snacks should be quick.",
+    }
+    base.policyOutcomes[policy.id] = { outcome: "satisfied", rationale: "original" }
+    const ctx = context({
+      request: { kind: "revision", text: "revise" },
+      recentPlan: base.grid,
+      customPolicies: [policy],
+      revisionRepairableCells: [
+        { day: "Mon", slotId: "breakfast" },
+        { day: "Tue", slotId: "breakfast" },
+      ],
+    })
+    const references = mealSessionReferences(ctx).byId
+    const poha = references.get("fixture_poha_breakfast")
+    const idli = references.get("fixture_idli_breakfast")
+    if (!poha || !idli) throw new Error("missing references")
+    const first = { grid: { Mon: { breakfast: { mealDefinitionId: poha } } } }
+    const second = {
+      grid: { Tue: { breakfast: { mealDefinitionId: idli } } },
+      policyOutcomes: { [policy.id]: { outcome: "satisfied" as const, rationale: "revised" } },
+    }
+    const decisions: DecisionsClient = {
+      async decide({ questions }) {
+        return {
+          id: "gen",
+          model: "decisions",
+          provider: "OpenAI",
+          answers: policyDecisionAnswers(questions, 0.01, "how long Mon snack1 takes to pack"),
+          usage: { inputTokens: 1, outputTokens: 0, costUsd: 0 },
+        }
+      },
+    }
+    const provider = providerWith(
+      evaluatePatchResponse(first),
+      evaluatePatchResponse(second),
+      clarifyResponse({
+        message: "Please clarify the snack policy.",
+        reasonCodes: ["persistent_policy_outcome_unverified"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "revise" }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(decisions),
+    })
+    const outputs = result.messages.filter(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(outputs).toHaveLength(2)
+    expect(outputs[0]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([expect.objectContaining({ code: "persistent_policy_outcome_unverified" })]),
+        },
+      },
+    })
+    expect(outputs[1]).toMatchObject({
+      output: {
+        output: {
+          failures: expect.arrayContaining([expect.objectContaining({ code: "persistent_policy_outcome_unverified" })]),
+          comparison: {
+            changedCells: 2,
+            changedPolicies: 1,
+            cells: expect.arrayContaining([
+              expect.objectContaining({ day: "Mon", slot: "breakfast", before: "poha", after: "paratha" }),
+              expect.objectContaining({ day: "Tue", slot: "breakfast", before: "paratha", after: "idli" }),
+            ]),
+            policies: [{ policyId: policy.id, change: "rationale" }],
+          },
+        },
+      },
+    })
+    expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
   it("resolves stable short references for evaluation and proposal across provider turns", async () => {
     const candidate = passingCandidate()
     const ctx = contextWithCandidateDefinitions(context(), candidate)
@@ -865,6 +1180,53 @@ describe("bounded meal-planning agent session", () => {
       expect.objectContaining({ tool: "propose_plan", outcome: "failed", failureCategory: "invalid-state" }),
     )
     expect(result.terminal?.kind).toBe("needs_clarification")
+  })
+
+  it("returns actionable alias feedback and rejects an invalid alias at proposal", async () => {
+    const poha = fixtureDefinition("poha", "breakfast", ["flattened rice"])
+    const ctx = context({
+      profile: {
+        ...context().profile,
+        mealDefinitions: [...FIXTURE_DEFINITIONS.filter((item) => item.id !== poha.id), poha],
+        pantryBaseline: ["wheat flour", "rice", "flattened rice (poha)"],
+      },
+    })
+    const selection = selectionCandidate(passingCandidate())
+    selection.grid.Mon.breakfast = { mealDefinitionId: poha.id, ingredientAliasesUsed: { poha: "flattened rice" } }
+    const wire = mealPlanSelectionCandidateToWire(selection)
+    const provider = providerWith(
+      { toolCalls: [call("evaluate", "evaluate_meal_plan", wire)], usage: { inputTokens: 0, outputTokens: 0 } },
+      evaluateResponse(passingCandidate()),
+      proposeResponse({ candidate: wire }),
+      clarifyResponse({
+        message: "Please clarify the ingredient.",
+        reasonCodes: ["invalid_ingredient_alias"],
+        interaction: { kind: "reply" },
+      }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "plan" }], { context: ctx })
+    const evaluation = result.messages.find(
+      (message) => message.role === "tool" && message.name === "evaluate_meal_plan",
+    )
+    expect(JSON.stringify(evaluation)).toContain("flattened rice (poha)")
+    expect(JSON.stringify(evaluation)).toContain("may be used in full")
+    const proposal = result.messages.find((message) => message.role === "tool" && message.name === "propose_plan")
+    expect(proposal).toMatchObject({
+      output: { ok: false, rejectionCodes: expect.arrayContaining(["invalid_ingredient_alias"]) },
+    })
+  })
+
+  it("identifies an exact duplicate alias source in wire input", () => {
+    const wire = mealPlanSelectionCandidateToWire(selectionCandidate(passingCandidate()))
+    const selection = wire.days
+      .find((day) => day.day === "Mon")
+      ?.cells.find((cell) => cell.slot === "breakfast")?.selection
+    if (!selection) throw new Error("missing breakfast selection")
+    selection.ingredientAliasesUsed = [
+      { availableIngredient: "poha", definitionIngredient: "rice" },
+      { availableIngredient: "poha", definitionIngredient: "wheat flour" },
+    ]
+    expect(() => mealPlanSelectionCandidateFromWire(wire, [])).toThrow('duplicate availableIngredient "poha"')
   })
 
   it.each([
@@ -2219,6 +2581,40 @@ describe("bounded meal-planning agent session", () => {
       expect(result.terminal.candidate.grid.Mon.breakfast.dish).toBe("poha")
       expect(result.terminal.candidate.grid.Tue.breakfast).toBe(base.grid.Tue.breakfast)
       expect(result.terminal.candidate.easyBuys).toEqual(base.easyBuys)
+    }
+  })
+
+  it("uses an active plan easy buy for a revision alias and preserves omitted cells", async () => {
+    const base = { ...passingCandidate(), easyBuys: ["poha"] }
+    const poha = fixtureDefinition("poha", "breakfast", ["flattened rice"])
+    const ctx = context({
+      request: { kind: "revision", text: "Use poha on Monday" },
+      feedbackItems: [{ id: "tg-1", text: "Use poha on Monday", scope: { day: "Mon", slot: "breakfast" } }],
+      recentPlan: base.grid,
+      profile: {
+        ...context().profile,
+        mealDefinitions: [...FIXTURE_DEFINITIONS.filter((item) => item.id !== poha.id), poha],
+      },
+    })
+    const reference = mealSessionReferences(ctx).byId.get(poha.id)
+    if (!reference) throw new Error("missing poha reference")
+    const patch = {
+      grid: { Mon: { breakfast: { mealDefinitionId: reference, ingredientAliasesUsed: { poha: "flattened rice" } } } },
+    }
+    const provider = providerWith(
+      evaluatePatchResponse(patch),
+      proposeResponse({ candidate: mealPlanSelectionPatchToWire(patch) }),
+    )
+    const result = await runMealPlanningAgentSession(provider, [{ role: "user", text: "Use poha on Monday" }], {
+      context: ctx,
+      revisionBaseCandidate: base,
+      easyBuyClassifier: createEasyBuyClassifier(feedbackDecisions().client),
+    })
+    expect(result.terminal).toMatchObject({ kind: "propose_plan" })
+    if (result.terminal?.kind === "propose_plan") {
+      expect(result.terminal.candidate.grid.Mon.breakfast.items).toEqual(["poha"])
+      expect(result.terminal.candidate.grid.Tue.breakfast).toEqual(base.grid.Tue.breakfast)
+      expect(result.terminal.candidate.easyBuys).toEqual(["poha"])
     }
   })
 

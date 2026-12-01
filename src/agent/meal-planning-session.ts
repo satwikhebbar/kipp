@@ -9,6 +9,7 @@ import type {
 } from "../meal-planning/easy-buy-classifier"
 import { findProhibitedEasyBuys, isKnownOrdinaryEasyBuy } from "../meal-planning/easy-buys"
 import {
+  cellsEqual,
   countsTowardMorningCooking,
   evaluateMealPlan,
   evaluateMealPlanSelection,
@@ -44,6 +45,7 @@ import {
   acceptedOutputSchema,
   createEvaluateMealPlanTool,
   MEAL_PLANNING_TOOL,
+  type MealPlanComparison,
   mealPlanSelectionCandidateFromWire,
   mealPlanSelectionPatchFromWire,
   needsClarificationInputSchema,
@@ -75,18 +77,19 @@ For home-lunch, select the vegetable curry/subzi as the meal represented in the 
 Respect the household's operating limits supplied in the context: hard dietary exclusions, unavailable weekly inventory, the per-day morning cook budget, and prior-night-prep rules.
 Use the household's catalog and configured rules to plan meals; do not apply a general health preference unless it appears in the supplied household context. The context also lists the household's persistent custom policies; record exactly one concise outcome with a short rationale for every persistent policy, and never claim certainty when a policy cannot be interpreted confidently.
 Build the initial grid or revision patch from meal selections. The context provides complete structured catalog records: use their listed slots, packing facts, cook minutes, prep requirement, and required ingredients rather than inferring them. Established meals use their session-local reference (such as M1) as mealDefinitionId; use only the reference shown in this session. ingredientChoices may contain only the permitted choices listed for that definition, and usesPriorNightPrep is meaningful only when prep is optional.
-For an initial plan, verify every required ingredient against the context's weekly inventory, pantry baseline, or easy buys; do not assume a near-match is available. For a revision, do not select an explicitly unavailable ingredient; the server adds other newly required ingredients to easyBuys after the revised plan is merged. If a catalog ingredient and the parent inventory use different names for the same ingredient, explicitly map the inventory spelling to the catalog spelling in ingredientAliasesUsed. Use this only for a genuine semantic match, for example [{ "availableIngredient": "rajma", "definitionIngredient": "kidney beans" }]; both names must be present in the context.
+For an initial plan, verify every required ingredient against weekly inventory, pantry baseline, or easy buys, including easy buys submitted in this candidate. For a revision, do not select explicitly unavailable ingredients; the server adds other newly required ingredients to easyBuys after the revised plan is merged. Alias sources may come from the active plan's easy buys, which the server supplies while validating a patch. Use ingredientAliasesUsed only when there is no direct match and a listed available ingredient is genuinely the same item as a required ingredient or permitted selected choice. Copy availableIngredient from context and definitionIngredient from the catalog exactly. Omit aliases for direct matches. They express availability equivalence, not display translation. Example direct match: { "mealDefinitionId": "M1" }. Example alias, only if M1 requires Kidney Beans, no direct match exists, and Rajma is listed as available: { "mealDefinitionId": "M1", "ingredientAliasesUsed": [{ "availableIngredient": "Rajma", "definitionIngredient": "Kidney Beans" }] }. A pantry entry "flattened rice (poha)" is not an exact "poha" availability entry. Use its full spelling only if it is genuinely the same ingredient. Do not infer equivalence from parentheses.
 Treat fresh produce in the weekly inventory as enough for one meal only, except onion, tomato, and potato, which may be reused across meals; do not schedule the same other fresh vegetable as the base of multiple meals unless the parent explicitly supplies a quantity or says it is available for reuse.
 When new foods are allowed and no suitable known meal can be selected, submit a structured proposal, for example: { "proposedMeal": { "name": "Carrot rice", "principalIngredients": ["rice", "carrot"], "vegetarian": true, "suitableSlots": ["home-lunch"], "packedFood": { "suitable": false, "dry": false }, "cookMinutes": 20, "priorNightPrep": "optional", "ingredients": ["rice", "carrot"] }, "usesPriorNightPrep": false }. For every proposed meal, keep principalIngredients and ingredients limited to dense, primary, meal-defining ingredients: grains, pulses, flour, dairy, specifically named produce, or prepared components. Do not add vague aggregates such as "vegetable" or "mixed vegetable", and do not add routine pantry seasonings or cooking basics such as salt, oil, turmeric, chilli, cumin, mustard seeds, curry leaves, or generic spices. Those are covered by the pantry baseline and must not create ingredient-availability failures. A new packed meal must travel safely in an ordinary lunchbox, have no likely spill or leak, be independently edible by hand or ordinary spoon, and require no reheating, cooking, assembly, or special equipment; dry slots additionally require dry spill-resistant food. Reuse a plan-local provisional meal only when its provisionalMealId appears in the current context's Plan-local provisional definitions; copy that ID exactly. Never reuse a provisional ID from memory, another plan, or an unrelated conversation.
-Required ingredients and ingredient choices must use the exact ingredient spelling present in the catalog, unless you provide an explicit alias. Ingredient naming locale defaults to India. Use familiar local ingredient names consistently (for example, "chana" rather than "chickpea", "toor dal" rather than "pigeon pea", and "sabudana" rather than "tapioca pearl"). Match those localized names exactly against the catalog, inventory, pantry baseline, or easy buys; use an explicit alias only when both spellings are present in context.
+Required ingredients and ingredient choices must use the exact ingredient spelling present in the catalog. Ingredient naming locale defaults to India. Use familiar local ingredient names consistently when wording new names for the user. Existing catalog spellings remain authoritative. Check for direct availability before adding aliases. Aliases are for resolving genuine availability differences, never for display translations.
 confirm that every ingredient name you returned uses its singular canonical form.
 policyOutcomes is an array of { policyId, outcome, rationale }; outcome is exactly one of 'satisfied', 'trade-off', or 'needs-clarification'. Each policy constitutes a self-check requirement; do not add a policy outcome solely to claim compliance.
 easyBuys is the short list of ordinary ingredients you are adding this week: staples, all-season vegetables and fruits, and everyday items from a neighborhood grocery. It is not the week's whole shopping list. Plain peanuts and roasted peanuts are allowed easy buys. Never add other long-shelf or specialty items (for example dry fruits, other nuts, seeds, jaggery, or paneer) to easyBuys; if the plan needs one, it must already be on hand. Do not place a dish name in easyBuys. Unless an inventory entry says otherwise, treat a listed fresh fruit or vegetable as sufficient for one planned meal; do not repeat it in easyBuys just because you use it. Pantry-baseline items are ordinarily stocked staples and may support normal reuse. When a request lists ingredients, ensure they are represented in inventory, pantry baseline, or easyBuys. Respect any configured dish-repeat limits and favorite-only repeat rules from the persistent policies; otherwise keep dishes distinct. A new week's plan should differ from the previous week's cooked mains while a fruit, dry fruit, or dry snack may repeat in a snack slot as a last resort. For an initial plan, the server reconciles easyBuys from the hydrated plan and the week's inventory/pantry before persisting; name your ordinary additions, but do not assume your list is authoritative.
+After a failed evaluation, address its latest specific failures. Preserve unaffected meals, ingredient choices, preparation decisions, and policy outcomes. Change additional cells only when interdependent constraints require it. Check the comparison for unintended changes. For revisions, keep all intended changes in the patch against the active plan. Re-evaluate the complete candidate and all constraints after every repair. If a policy verdict is uncertain, use available evidence or ask for clarification.
 Validate the candidate with evaluate_meal_plan, revise objective failures, self-check the free-form policies, then finish with exactly one terminal action. Call propose_plan only when the evaluation passes and every submitted feedback is represented by a feedbackItems entry or an outcome rationale. Include a short justification in propose_plan explaining the plan in plain language. Call needs_clarification when a targeted question is required to plan confidently; include every failure code from the latest evaluation when there is one. Before evaluation, use an empty reasonCodes list unless the clarification is caused directly by a known hard constraint; then include its applicable failure code, such as hard_exclusion. Keep the message concise, in plain language. Never expose opaque ids, credentials, or internal tokens in the message.
 For persistent policy failures, use the cited fact to repair a contradicted claim or the plan. If the verdict is uncertain, supply the missing evidence if you have it or ask a focused question when it is needed. Do not report an uncertain claim as a violation or guess the affected cell. A verifier error means the check was unavailable. Re-evaluating the same evidence reuses a valid verdict, including uncertainty.
 
 ## Examples
-Known selection example (only if M1 is the relevant meal in this session): { "mealDefinitionId": "M1", "ingredientChoices": ["spinach"], "ingredientAliasesUsed": [{ "availableIngredient": "whole-wheat atta", "definitionIngredient": "wheat flour" }], "usesPriorNightPrep": true }.
+Known selection example with direct availability (only if M1 is relevant): { "mealDefinitionId": "M1", "ingredientChoices": ["spinach"], "usesPriorNightPrep": true }.
 `
 
 export interface MealPlanningAgentSessionOptions {
@@ -305,11 +308,19 @@ export async function runMealPlanningAgentSession(
       },
     }
   }
+  let previousSelection: MealPlanSelectionEvaluation | undefined
   const evaluationTool = createEvaluateMealPlanTool(
     options.context,
     options.revisionBaseCandidate,
     (selection) => classifySemanticChecks(selection, options.context),
     (candidate) => resolveMealSessionReferences(candidate, options.context),
+    (selection) => {
+      if (!selection.candidate) return previousSelection ? { status: "unavailable" } : undefined
+      const previous = previousSelection
+      const comparison = previous ? compareEvaluations(previous, selection) : undefined
+      previousSelection = selection
+      return comparison
+    },
   )
   const registry: ToolRegistry = {
     [MEAL_PLANNING_TOOL.EVALUATE]: {
@@ -758,4 +769,99 @@ function enforceCompleteClarification(
   const opaqueIds = feedbackItems.map((item) => item.id)
   if (opaqueIds.some((id) => message.includes(id)))
     throw new ToolHandlerError("opaque feedback id was exposed in user-facing text", "invalid-state")
+}
+
+const COMPARISON_CELL_LIMIT = 8
+const COMPARISON_POLICY_LIMIT = 4
+const COMPARISON_BYTE_LIMIT = 1200
+
+/** Summarizes changes between two hydrated evaluations without copying prior plans. */
+export function compareEvaluations(
+  previous: MealPlanSelectionEvaluation,
+  current: MealPlanSelectionEvaluation,
+): MealPlanComparison {
+  const before = previous.candidate as MealPlanCandidate
+  const after = current.candidate as MealPlanCandidate
+  const cells: Array<{
+    day: string
+    slot: string
+    change: string
+    before?: string
+    after?: string
+    fields?: string[]
+  }> = []
+  const days = [...new Set([...Object.keys(before.grid), ...Object.keys(after.grid)])].sort()
+  for (const day of days) {
+    const slots = [...new Set([...Object.keys(before.grid[day] ?? {}), ...Object.keys(after.grid[day] ?? {})])].sort()
+    for (const slot of slots) {
+      const oldCell = before.grid[day]?.[slot]
+      const newCell = after.grid[day]?.[slot]
+      const key = `${day}\u0000${slot}`
+      const packingChanged =
+        previous.catalogApprovedPackedCells.has(key) !== current.catalogApprovedPackedCells.has(key)
+      if (oldCell && newCell && cellsEqual(oldCell, newCell) && !packingChanged) continue
+      const entry: (typeof cells)[number] = {
+        day,
+        slot,
+        change: !oldCell ? "added" : !newCell ? "removed" : "changed",
+      }
+      if (oldCell?.dish !== newCell?.dish || !oldCell || !newCell) {
+        if (oldCell) entry.before = oldCell.dish.slice(0, 60)
+        if (newCell) entry.after = newCell.dish.slice(0, 60)
+      } else {
+        const fields: string[] = []
+        if (oldCell.vegetarian !== newCell.vegetarian) fields.push("vegetarian")
+        if (oldCell.cookMinutes !== newCell.cookMinutes) fields.push("cookMinutes")
+        if (oldCell.priorNightPrep !== newCell.priorNightPrep) fields.push("prep")
+        if (JSON.stringify(oldCell.items) !== JSON.stringify(newCell.items)) fields.push("items")
+        if (packingChanged) fields.push("packingEvidence")
+        entry.fields = fields
+      }
+      cells.push(entry)
+    }
+  }
+  const policies: Array<{ policyId: string; change: string; before?: string; after?: string }> = []
+  for (const id of [...new Set([...Object.keys(before.policyOutcomes), ...Object.keys(after.policyOutcomes)])].sort()) {
+    const oldOutcome = before.policyOutcomes[id]
+    const newOutcome = after.policyOutcomes[id]
+    if (oldOutcome?.outcome === newOutcome?.outcome && oldOutcome?.rationale === newOutcome?.rationale) continue
+    const change = !oldOutcome
+      ? "added"
+      : !newOutcome
+        ? "removed"
+        : oldOutcome.outcome === newOutcome.outcome
+          ? "rationale"
+          : "changed"
+    policies.push({
+      policyId: id,
+      change,
+      ...(oldOutcome && change !== "rationale" ? { before: oldOutcome.outcome } : {}),
+      ...(newOutcome && change !== "rationale" ? { after: newOutcome.outcome } : {}),
+    })
+  }
+  const failureKeys = new Set(
+    current.evaluation.failures
+      .filter((failure) => failure.day && failure.slot)
+      .map((failure) => `${failure.day}\u0000${failure.slot}`),
+  )
+  cells.sort(
+    (a, b) => Number(failureKeys.has(`${b.day}\u0000${b.slot}`)) - Number(failureKeys.has(`${a.day}\u0000${a.slot}`)),
+  )
+  const result = {
+    changedCells: cells.length,
+    changedPolicies: policies.length,
+    cells: cells.slice(0, COMPARISON_CELL_LIMIT),
+    policies: policies.slice(0, COMPARISON_POLICY_LIMIT),
+    truncated: false,
+  }
+  result.truncated = result.cells.length < cells.length || result.policies.length < policies.length
+  while (
+    new TextEncoder().encode(JSON.stringify(result)).length > COMPARISON_BYTE_LIMIT &&
+    (result.cells.length || result.policies.length)
+  ) {
+    if (result.policies.length) result.policies.pop()
+    else result.cells.pop()
+    result.truncated = true
+  }
+  return result
 }
