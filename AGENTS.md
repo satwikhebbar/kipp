@@ -32,6 +32,11 @@ bd dolt push          # Push beads data to remote
 Run `pnpm run docs` or `pnpm check`. The `pnpm docs` shorthand opens the npm
 page because this package is named `linkedin-pipeline`.
 
+## Live-test selection
+
+When submitting or reviewing a diff that changes prompts, model-facing behavior,
+or provider integration, apply the [live-test selection guide](docs/live-test-selection.md).
+
 ## Non-Interactive Shell Commands
 
 **ALWAYS use non-interactive flags** with file operations to avoid hanging on confirmation prompts.

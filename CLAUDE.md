@@ -73,6 +73,11 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 Run `pnpm run docs` or `pnpm check`. The `pnpm docs` shorthand opens the npm
 page because this package is named `linkedin-pipeline`.
 
+## Live-test selection
+
+When submitting or reviewing a diff that changes prompts, model-facing behavior,
+or provider integration, apply the [live-test selection guide](docs/live-test-selection.md).
+
 ```bash
 pnpm run docs
 pnpm check
