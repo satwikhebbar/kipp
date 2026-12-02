@@ -108,10 +108,28 @@ function cellMarkers(version: MealPlanVersionRecord, dish: string, priorNightPre
   return markers.length ? ` (${markers.join(", ")})` : ""
 }
 
-/** Returns the labels of every policy carrying a material trade-off, in policy order. */
+/** Returns legacy trade-offs and verified typed compromises using the version's policy identities. */
 function materialTradeOffs(version: MealPlanVersionRecord, customPolicies: CustomPolicy[]): string[] {
-  const labels = new Map(customPolicies.map((policy) => [policy.id, policy.label]))
-  return Object.entries(version.candidate.policyOutcomes)
-    .filter(([, outcome]) => outcome.outcome === "trade-off")
-    .map(([id]) => labels.get(id) ?? id)
+  const snapshot = version.evaluation.policySnapshot
+  const policies = new Map((snapshot ?? customPolicies).map((policy) => [policy.id, policy]))
+  const legacy = Object.entries(version.candidate.policyOutcomes).flatMap(([id, outcome]) => {
+    if (outcome.outcome !== "trade-off") return []
+    const policy = policies.get(snapshot ? id : id.split("/")[0])
+    if (snapshot && (!policy || policy.rules !== undefined)) return []
+    return [policy?.label ?? id]
+  })
+  const typed = snapshot
+    ? (version.evaluation.policyRuleResults ?? []).flatMap((result) => {
+        if (result.evaluator !== "free-form" || result.verdict !== "supported" || result.claim?.outcome !== "trade-off")
+          return []
+        const policy = policies.get(result.policyId)
+        if (
+          !Array.isArray(policy?.rules) ||
+          !policy.rules.some((rule) => rule?.type === "free-form" && rule.id === result.ruleId)
+        )
+          return []
+        return [`${policy.label} (${result.ruleId})`]
+      })
+    : []
+  return [...legacy, ...typed]
 }

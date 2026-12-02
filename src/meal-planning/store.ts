@@ -5,6 +5,7 @@ import {
   decodeCompletionRejectedIds,
   decodeCompletionWeeklyExceptions,
 } from "./completion"
+import { adaptLegacyPolicy, VARIETY_SEED_INSTRUCTION } from "./policy-rules"
 import { createD1MealRetryStore, createMemoryMealRetryStore, type MealRetryStore } from "./retry-store"
 import { normalizeLegacyMealSchedule } from "./schedule"
 import type {
@@ -793,51 +794,53 @@ export function upgradeLegacyHalfDaySnackDefinitions(profile: MealProfile): Meal
 }
 
 /** The initial household configuration per spec §5.11 (planning policies for snacks, ingredients, variety, nutrition, and school rules). */
-const SEED_CUSTOM_POLICIES: CustomPolicy[] = [
-  {
-    id: "snack-policy",
-    label: "Snack policy",
-    scope: "persistent",
-    value: "School snacks should usually be dry, quick to pack, and not cooked that morning.",
-  },
-  {
-    id: "ingredient-naming",
-    label: "Ingredient naming",
-    scope: "persistent",
-    value: "Use ingredient names localized to India and always write them in singular form.",
-  },
-  {
-    id: "relevant-variety",
-    label: "Relevant variety",
-    scope: "persistent",
-    value: "Repeat a dish at most twice in the plan, and only when it is marked as a favourite.",
-  },
-  {
-    id: "nutrition-target-fruit",
-    label: "Nutrition target",
-    scope: "persistent",
-    value: "Pack fruit in exactly three snacks each week.",
-  },
-  {
-    id: "nutrition-target-nuts",
-    label: "Nutrition target",
-    scope: "persistent",
-    value: "Include nuts or dry fruits regularly.",
-  },
-  {
-    id: "school-rule",
-    label: "School rule",
-    scope: "persistent",
-    value: "Avoid biscuits, chips, and junk food in packed meals.",
-  },
-  {
-    id: "cheat-day",
-    label: "Friday cheat day",
-    scope: "persistent",
-    value:
-      "The household may plan one special treat on Friday (e.g., a sweeter breakfast, a richer dish, or a dessert). The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
-  },
-]
+const SEED_CUSTOM_POLICIES: CustomPolicy[] = (
+  [
+    {
+      id: "snack-policy",
+      label: "Snack policy",
+      scope: "persistent",
+      value: "School snacks should usually be dry, quick to pack, and not cooked that morning.",
+    },
+    {
+      id: "ingredient-naming",
+      label: "Ingredient naming",
+      scope: "persistent",
+      value: "Use ingredient names localized to India and always write them in singular form.",
+    },
+    {
+      id: "relevant-variety",
+      label: "Relevant variety",
+      scope: "persistent",
+      value: VARIETY_SEED_INSTRUCTION,
+    },
+    {
+      id: "nutrition-target-fruit",
+      label: "Nutrition target",
+      scope: "persistent",
+      value: "Pack fruit in exactly three snacks each week.",
+    },
+    {
+      id: "nutrition-target-nuts",
+      label: "Nutrition target",
+      scope: "persistent",
+      value: "Include nuts or dry fruits regularly.",
+    },
+    {
+      id: "school-rule",
+      label: "School rule",
+      scope: "persistent",
+      value: "Avoid biscuits, chips, and junk food in packed meals.",
+    },
+    {
+      id: "cheat-day",
+      label: "Friday cheat day",
+      scope: "persistent",
+      value:
+        "The household may plan one special treat on Friday (e.g., a sweeter breakfast, a richer dish, or a dessert). The treat never relaxes hard dietary exclusions, vegetarian school meals, the dry/packable snack rule, the school rule against biscuits/chips/junk in packed meals, the morning cook budget, or the prior-night-prep rules.",
+    },
+  ] satisfies CustomPolicy[]
+).map(adaptLegacyPolicy)
 
 const LEGACY_CHEAT_DAY_POLICY: CustomPolicy = {
   id: "cheat-day",
@@ -857,7 +860,8 @@ function upgradeLegacyCheatDayPolicy(policies: CustomPolicy[]): CustomPolicy[] {
   if (
     current.label !== LEGACY_CHEAT_DAY_POLICY.label ||
     current.scope !== LEGACY_CHEAT_DAY_POLICY.scope ||
-    current.value !== LEGACY_CHEAT_DAY_POLICY.value
+    current.value !== LEGACY_CHEAT_DAY_POLICY.value ||
+    current.rules !== undefined
   )
     return policies
   const upgraded = [...policies]
@@ -1315,7 +1319,7 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
         return {
           chatId: String(row.chat_id),
           profile: upgradedProfile,
-          customPolicies: upgradedCustomPolicies,
+          customPolicies: upgradedCustomPolicies.map(adaptLegacyPolicy),
           schedule: upgradedSchedule,
           location: parseJson<StoredLocation | null>(String(row.location_json), null),
           configurationVersion:
@@ -1374,7 +1378,7 @@ export function createMealPlanningStore(db: D1Database): MealPlanningStore {
         profile: {
           chatId: String(result.chat_id),
           profile: parseJson<MealProfile>(String(result.profile_json), SEED_PROFILE),
-          customPolicies: parseJson<CustomPolicy[]>(String(result.custom_policies_json), []),
+          customPolicies: parseJson<CustomPolicy[]>(String(result.custom_policies_json), []).map(adaptLegacyPolicy),
           schedule: parseJson<MealSchedule>(String(result.schedule_json), SEED_SCHEDULE),
           location: parseJson<StoredLocation | null>(String(result.location_json), null),
           configurationVersion: Number(result.version),
@@ -2476,7 +2480,7 @@ export function createInMemoryMealPlanningStore(options: InMemoryMealPlanningSto
               plan.establishedMealDefinitions = upgradedProfile.mealDefinitions ?? []
           }
         }
-        return existing
+        return { ...existing, customPolicies: existing.customPolicies.map(adaptLegacyPolicy) }
       }
       const now = nowIso()
       const profile: StoredMealProfile = {

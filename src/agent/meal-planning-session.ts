@@ -15,9 +15,11 @@ import {
   evaluateMealPlanSelection,
   evaluateMealPlanSelectionPatch,
   isConcretePlanFeedback,
+  makeDishIdentity,
 } from "../meal-planning/evaluation"
 import { effectiveMealSlot, isHalfDay } from "../meal-planning/half-day"
 import { normalizeIngredient } from "../meal-planning/ingredient-normalization"
+import { adaptLegacyPolicy, customPolicySchema, policyClaimKey } from "../meal-planning/policy-rules"
 import { resolveMealSessionReferences } from "../meal-planning/session-references"
 import type {
   FailureCode,
@@ -27,10 +29,10 @@ import type {
   MealPlanCandidate,
   MealPlanContext,
   MealPlanEvaluation,
-  MealPlanFailure,
   MealPlanSelectionCandidate,
   MealPlanSelectionEvaluation,
   MealPlanSelectionPatch,
+  PolicyRuleResult,
   ResolvedWeekContextUpdate,
   WeeklyExceptions,
   WeeklyInventory,
@@ -75,14 +77,14 @@ When the household context includes school-lunch, it is packed for school and ho
 School meals are always vegetarian (no meat). For each packed slot, follow that slot's configured packing suitability, dryness, and cook-minute limits; do not apply a blanket dry or no-cooking rule to every packed snack.
 For home-lunch, select the vegetable curry/subzi as the meal represented in the home-lunch slot. The parent can choose the accompanying staple (plain rice or chapati) and protein dish (dal, kadhi, sambar, or another lentil-based dish) separately for now. A flavored-rice meal such as pulao or tomato rice is an explicit exception and may stand alone.
 Respect the household's operating limits supplied in the context: hard dietary exclusions, unavailable weekly inventory, the per-day morning cook budget, and prior-night-prep rules.
-Use the household's catalog and configured rules to plan meals; do not apply a general health preference unless it appears in the supplied household context. The context also lists the household's persistent custom policies; record exactly one concise outcome with a short rationale for every persistent policy, and never claim certainty when a policy cannot be interpreted confidently.
+Use the household's catalog and configured rules to plan meals; do not apply a general health preference unless it appears in the supplied household context. The context also lists the household's persistent custom policies; record one concise outcome with a short rationale for every applicable persistent legacy policy and persistent free-form rule, and never claim certainty when a policy cannot be interpreted confidently.
 Build the initial grid or revision patch from meal selections. The context provides complete structured catalog records: use their listed slots, packing facts, cook minutes, prep requirement, and required ingredients rather than inferring them. Established meals use their session-local reference (such as M1) as mealDefinitionId; use only the reference shown in this session. ingredientChoices may contain only the permitted choices listed for that definition, and usesPriorNightPrep is meaningful only when prep is optional.
 For an initial plan, verify every required ingredient against weekly inventory, pantry baseline, or easy buys, including easy buys submitted in this candidate. For a revision, do not select explicitly unavailable ingredients; the server adds other newly required ingredients to easyBuys after the revised plan is merged. Alias sources may come from the active plan's easy buys, which the server supplies while validating a patch. Use ingredientAliasesUsed only when there is no direct match and a listed available ingredient is genuinely the same item as a required ingredient or permitted selected choice. Copy availableIngredient from context and definitionIngredient from the catalog exactly. Omit aliases for direct matches. They express availability equivalence, not display translation. Example direct match: { "mealDefinitionId": "M1" }. Example alias, only if M1 requires Kidney Beans, no direct match exists, and Rajma is listed as available: { "mealDefinitionId": "M1", "ingredientAliasesUsed": [{ "availableIngredient": "Rajma", "definitionIngredient": "Kidney Beans" }] }. A pantry entry "flattened rice (poha)" is not an exact "poha" availability entry. Use its full spelling only if it is genuinely the same ingredient. Do not infer equivalence from parentheses.
 Treat fresh produce in the weekly inventory as enough for one meal only, except onion, tomato, and potato, which may be reused across meals; do not schedule the same other fresh vegetable as the base of multiple meals unless the parent explicitly supplies a quantity or says it is available for reuse.
 When new foods are allowed and no suitable known meal can be selected, submit a structured proposal, for example: { "proposedMeal": { "name": "Carrot rice", "principalIngredients": ["rice", "carrot"], "vegetarian": true, "suitableSlots": ["home-lunch"], "packedFood": { "suitable": false, "dry": false }, "cookMinutes": 20, "priorNightPrep": "optional", "ingredients": ["rice", "carrot"] }, "usesPriorNightPrep": false }. For every proposed meal, keep principalIngredients and ingredients limited to dense, primary, meal-defining ingredients: grains, pulses, flour, dairy, specifically named produce, or prepared components. Do not add vague aggregates such as "vegetable" or "mixed vegetable", and do not add routine pantry seasonings or cooking basics such as salt, oil, turmeric, chilli, cumin, mustard seeds, curry leaves, or generic spices. Those are covered by the pantry baseline and must not create ingredient-availability failures. A new packed meal must travel safely in an ordinary lunchbox, have no likely spill or leak, be independently edible by hand or ordinary spoon, and require no reheating, cooking, assembly, or special equipment; dry slots additionally require dry spill-resistant food. Reuse a plan-local provisional meal only when its provisionalMealId appears in the current context's Plan-local provisional definitions; copy that ID exactly. Never reuse a provisional ID from memory, another plan, or an unrelated conversation.
 Required ingredients and ingredient choices must use the exact ingredient spelling present in the catalog. Ingredient naming locale defaults to India. Use familiar local ingredient names consistently when wording new names for the user. Existing catalog spellings remain authoritative. Check for direct availability before adding aliases. Aliases are for resolving genuine availability differences, never for display translations.
 confirm that every ingredient name you returned uses its singular canonical form.
-policyOutcomes is an array of { policyId, outcome, rationale }; outcome is exactly one of 'satisfied', 'trade-off', or 'needs-clarification'. Each policy constitutes a self-check requirement; do not add a policy outcome solely to claim compliance.
+policyOutcomes is an array of { policyId, ruleId?, outcome, rationale }; provide a separate outcome for each applicable persistent free-form rule using its ruleId, and for each applicable persistent legacy policy using its policyId without a ruleId. Current-week policies are context only and require no claim; never submit claims for structured rules. Outcome is exactly one of 'satisfied', 'trade-off', or 'needs-clarification'. Each applicable persistent policy constitutes a self-check requirement; do not add a policy outcome solely to claim compliance.
 easyBuys is the short list of ordinary ingredients you are adding this week: staples, all-season vegetables and fruits, and everyday items from a neighborhood grocery. It is not the week's whole shopping list. Plain peanuts and roasted peanuts are allowed easy buys. Never add other long-shelf or specialty items (for example dry fruits, other nuts, seeds, jaggery, or paneer) to easyBuys; if the plan needs one, it must already be on hand. Do not place a dish name in easyBuys. Unless an inventory entry says otherwise, treat a listed fresh fruit or vegetable as sufficient for one planned meal; do not repeat it in easyBuys just because you use it. Pantry-baseline items are ordinarily stocked staples and may support normal reuse. When a request lists ingredients, ensure they are represented in inventory, pantry baseline, or easyBuys. Respect any configured dish-repeat limits and favorite-only repeat rules from the persistent policies; otherwise keep dishes distinct. A new week's plan should differ from the previous week's cooked mains while a fruit, dry fruit, or dry snack may repeat in a snack slot as a last resort. For an initial plan, the server reconciles easyBuys from the hydrated plan and the week's inventory/pantry before persisting; name your ordinary additions, but do not assume your list is authoritative.
 After a failed evaluation, address its latest specific failures. Preserve unaffected meals, ingredient choices, preparation decisions, and policy outcomes. Change additional cells only when interdependent constraints require it. Check the comparison for unintended changes. For revisions, keep all intended changes in the patch against the active plan. Re-evaluate the complete candidate and all constraints after every repair. If a policy verdict is uncertain, use available evidence or ask for clarification.
 Validate the candidate with evaluate_meal_plan, revise objective failures, self-check the free-form policies, then finish with exactly one terminal action. Call propose_plan only when the evaluation passes and every submitted feedback is represented by a feedbackItems entry or an outcome rationale. Include a short justification in propose_plan explaining the plan in plain language. Call needs_clarification when a targeted question is required to plan confidently; include every failure code from the latest evaluation when there is one. Before evaluation, use an empty reasonCodes list unless the clarification is caused directly by a known hard constraint; then include its applicable failure code, such as hard_exclusion. Keep the message concise, in plain language. Never expose opaque ids, credentials, or internal tokens in the message.
@@ -173,10 +175,26 @@ export async function runMealPlanningAgentSession(
     selection: MealPlanSelectionEvaluation,
     context: MealPlanContext,
   ): Promise<MealPlanSelectionEvaluation> => {
-    const classifier = options.easyBuyClassifier
+    const classifier: EasyBuyClassifier = options.easyBuyClassifier ?? {
+      classify: async (_easyBuys, _packedMeals, policies = []) => ({
+        nonOrdinaryEasyBuys: [],
+        unsuitablePackedMeals: [],
+        unverifiedPackedMeals: [],
+        policyOutcomes: policies.map((policy) => ({
+          policyId: policy.policyId,
+          label: policy.label,
+          verdict: policy.ruleId ? ("uncertain" as const) : ("supported" as const),
+          reason: policy.ruleId ? ("ambiguous-score" as const) : ("claim-supported" as const),
+          detail: "Semantic classifier unavailable",
+        })),
+        unaddressedFeedback: [],
+        unverifiedFeedback: [],
+        usage: ZERO_DECISION_USAGE,
+      }),
+    }
     // Only spend a Decisions request once the deterministic checks pass; a
     // plan that already fails them is blocked regardless.
-    if (!classifier || !selection.candidate || !selection.evaluation.pass) return selection
+    if (!selection.candidate || !selection.evaluation.pass) return selection
     const packedMeals = packedMealChecks(selection, context)
     const persistentPolicies = persistentPolicyChecks(selection, context, clarificationExchanges)
     const feedbackChecks = authoritativeFeedbackChecks(selection, context, clarificationExchanges)
@@ -186,7 +204,13 @@ export async function runMealPlanningAgentSession(
       persistentPolicies.length === 0 &&
       feedbackChecks.length === 0
     )
-      return selection
+      return {
+        ...selection,
+        evaluation: {
+          ...selection.evaluation,
+          policySnapshot: structuredClone(context.customPolicies.map(adaptLegacyPolicy)),
+        },
+      }
     // Persistent policy checks contain both current and prior-week plan cells,
     // so the cache cannot reuse a verdict after the comparison baseline changes.
     const key = JSON.stringify({ candidate: selection.candidate, packedMeals, persistentPolicies, feedbackChecks })
@@ -317,30 +341,34 @@ export async function runMealPlanningAgentSession(
       unaddressedFeedback,
       unverifiedFeedback,
     } = classification
-    const policyFailures = policyOutcomes.flatMap<MealPlanFailure>((policy) => {
-      if (policy.verdict === "supported") return []
-      const codes = {
-        contradicted: "persistent_policy_outcome_unsubstantiated",
-        uncertain: "persistent_policy_outcome_unverified",
-        "verifier-error": "persistent_policy_verifier_error",
-      } as const
-      return [
-        {
-          code: codes[policy.verdict],
-          ...(policy.day !== undefined ? { day: policy.day, slot: policy.slot } : {}),
-          detail: `${policy.detail} (policy id: ${policy.policyId})`,
-        },
-      ]
-    })
-    if (
-      nonOrdinaryEasyBuys.length === 0 &&
-      unsuitablePackedMeals.length === 0 &&
-      unverifiedPackedMeals.length === 0 &&
-      policyFailures.length === 0 &&
-      unaddressedFeedback.length === 0 &&
-      unverifiedFeedback.length === 0
-    )
-      return selection
+    const typedResults: PolicyRuleResult[] = persistentPolicies
+      .map((policy, index) => ({ policy, judged: policyOutcomes[index] }))
+      .filter(({ policy }) => policy.ruleId)
+      .map(({ policy, judged }) => {
+        const verdict = judged?.verdict === "verifier-error" ? "uncertain" : (judged?.verdict ?? "uncertain")
+        const disposition =
+          verdict === "contradicted"
+            ? policy.onFailure
+            : verdict === "uncertain"
+              ? policy.onUncertainty
+              : policy.outcome === "trade-off"
+                ? policy.onTradeOff
+                : "none"
+        return {
+          policyId: policy.policyId,
+          ruleId: policy.ruleId ?? "",
+          evaluator: "free-form",
+          verdict,
+          disposition: disposition ?? "block",
+          claim: { outcome: policy.outcome, rationale: policy.rationale },
+          ...(judged?.score === undefined ? {} : { score: judged.score }),
+          evidence: {
+            planCells: policy.planCells,
+            priorWeekPlanCells: policy.priorWeekPlanCells,
+            favouriteMarkers: policy.favouriteMarkers,
+          },
+        }
+      })
     const semanticFailures = [
       ...unsuitablePackedMeals.map((meal) => ({
         code: "packed_slot_semantically_unsuitable" as const,
@@ -354,7 +382,35 @@ export async function runMealPlanningAgentSession(
         slot: meal.slot,
         detail: meal.detail,
       })),
-      ...policyFailures,
+      ...typedResults
+        .filter((result) => result.disposition === "block")
+        .map((result) => ({
+          code:
+            result.verdict === "contradicted" || result.verdict === "supported"
+              ? ("persistent_policy_outcome_unsubstantiated" as const)
+              : ("persistent_policy_outcome_unverified" as const),
+          policyId: result.policyId,
+          ruleId: result.ruleId,
+          detail:
+            result.verdict === "supported" && result.claim?.outcome === "trade-off"
+              ? `policy "${result.policyId}" rule "${result.ruleId}" has a verified compromise; remove the compromise from the plan`
+              : `policy "${result.policyId}" rule "${result.ruleId}" is ${result.verdict}`,
+        })),
+      ...policyOutcomes.flatMap((policy, index) => {
+        if (persistentPolicies[index].ruleId || policy.verdict === "supported") return []
+        const codes = {
+          contradicted: "persistent_policy_outcome_unsubstantiated",
+          uncertain: "persistent_policy_outcome_unverified",
+          "verifier-error": "persistent_policy_verifier_error",
+        } as const
+        return [
+          {
+            code: codes[policy.verdict],
+            ...(policy.day !== undefined ? { day: policy.day, slot: policy.slot } : {}),
+            detail: `${policy.detail} (policy id: ${policy.policyId})`,
+          },
+        ]
+      }),
       ...unaddressedFeedback.map((feedback) => ({
         code: "unaddressed_feedback" as const,
         detail: feedback.detail,
@@ -373,6 +429,8 @@ export async function runMealPlanningAgentSession(
         ...evaluation,
         pass: evaluation.pass && semanticFailures.length === 0,
         failures: [...evaluation.failures, ...semanticFailures],
+        policyRuleResults: [...(evaluation.policyRuleResults ?? []), ...typedResults],
+        policySnapshot: structuredClone(context.customPolicies.map(adaptLegacyPolicy)),
       },
     }
   }
@@ -408,7 +466,7 @@ export async function runMealPlanningAgentSession(
       privacy: "private",
       batching: "isolated",
       handler: async (input) => {
-        const policyIds = options.context.customPolicies.map((policy) => policy.id)
+        const policyIds = options.context.customPolicies
         const candidate = resolveMealSessionReferences(
           isRevisionPatch
             ? mealPlanSelectionPatchFromWire(input.candidate, policyIds)
@@ -437,6 +495,7 @@ export async function runMealPlanningAgentSession(
               )
             : evaluateMealPlanSelection(candidate as MealPlanSelectionCandidate, evaluationContext)
         selectionEvaluation = await classifySemanticChecks(selectionEvaluation, evaluationContext)
+        latestEvaluation = selectionEvaluation.evaluation
         if (!selectionEvaluation.candidate)
           throw new ToolHandlerError(
             "proposed plan could not be hydrated",
@@ -587,12 +646,18 @@ function persistentPolicyChecks(
 ): PersistentPolicyCheck[] {
   if (!selection.candidate) return []
   const candidate = selection.candidate
+  const dishIdentity = makeDishIdentity([
+    ...(context.profile.mealDefinitions ?? []),
+    ...(context.provisionalMealDefinitions ?? []),
+  ])
+  const favourites = new Set(context.profile.foodPreferences.favourites.map(dishIdentity))
   const planCells = (grid: MealGrid | null | undefined) =>
     Object.entries(grid ?? {}).flatMap(([day, slots]) =>
       Object.entries(slots).map(([slot, cell]) => ({
         day,
         slot,
         dish: cell.dish,
+        identity: dishIdentity(cell.dish),
         ingredients: cell.items,
         cookMinutes: cell.cookMinutes,
         priorNightPrep: cell.priorNightPrep,
@@ -609,24 +674,43 @@ function persistentPolicyChecks(
     }
   })
   const priorWeekPlanCells = planCells(context.priorWeekPlan)
-  return context.customPolicies.flatMap((policy) => {
-    if (policy.scope !== "persistent") return []
-    const outcome = candidate.policyOutcomes[policy.id]
-    if (!outcome || (outcome.outcome !== "satisfied" && outcome.outcome !== "trade-off")) return []
-    return [
-      {
-        policyId: policy.id,
-        label: policy.label,
-        value: policy.value,
-        outcome: outcome.outcome,
-        rationale: outcome.rationale,
-        clarificationExchanges,
-        easyBuys: candidate.easyBuys,
-        weeklyInventory: context.weeklyInventory,
-        planCells: currentWeekPlanCells,
-        priorWeekPlanCells,
-      },
-    ]
+  const favouriteMarkers = Object.fromEntries(
+    [...currentWeekPlanCells, ...priorWeekPlanCells].map((cell) => [cell.identity, favourites.has(cell.identity)]),
+  )
+  return context.customPolicies.flatMap((rawPolicy) => {
+    const policy = adaptLegacyPolicy(rawPolicy)
+    if (policy.scope !== "persistent" || !customPolicySchema.safeParse(policy).success) return []
+    const rules = policy.rules === undefined ? [null] : policy.rules.filter((rule) => rule.type === "free-form")
+    return rules.flatMap((rule) => {
+      const key = rule ? policyClaimKey(policy.id, rule.id) : policy.id
+      const outcome = candidate.policyOutcomes[key]
+      if (!outcome || (!rule && outcome.outcome === "needs-clarification")) return []
+      if (rule && rule.type !== "free-form") return []
+      return [
+        {
+          policyId: policy.id,
+          ...(rule
+            ? {
+                ruleId: rule.id,
+                claimKey: key,
+                onFailure: rule.onFailure,
+                onUncertainty: rule.onUncertainty,
+                onTradeOff: rule.onTradeOff,
+                favouriteMarkers,
+              }
+            : {}),
+          label: policy.label,
+          value: rule ? rule.instruction : policy.value,
+          outcome: outcome.outcome,
+          rationale: outcome.rationale,
+          clarificationExchanges,
+          easyBuys: candidate.easyBuys,
+          weeklyInventory: context.weeklyInventory,
+          planCells: currentWeekPlanCells,
+          priorWeekPlanCells,
+        },
+      ]
+    })
   })
 }
 
@@ -704,12 +788,22 @@ function authoritativeFeedbackChecks(
         hasCandidateCells: changes.some((change) => change.after !== null),
         citedOutcomes: Object.entries(candidate.policyOutcomes).flatMap(([policyId, outcome]) => {
           if (!outcome.rationale.includes(item.id)) return []
-          const policy = context.customPolicies.find((entry) => entry.id === policyId)
+          const [baseId, ruleId] = policyId.split("/")
+          const policy = context.customPolicies.find((entry) => entry.id === baseId)
+          const effective = policy && adaptLegacyPolicy(policy)
+          const rule = Array.isArray(effective?.rules)
+            ? effective.rules.find(
+                (item) =>
+                  item &&
+                  typeof item === "object" &&
+                  item.id === (ruleId ?? (baseId === "relevant-variety" ? "default" : "")),
+              )
+            : undefined
           return [
             {
               policyId,
               policyLabel: policy?.label ?? policyId,
-              policy: policy?.value ?? "",
+              policy: rule?.type === "free-form" ? rule.instruction : (policy?.value ?? ""),
               outcome: outcome.outcome,
               rationale: outcome.rationale,
             },

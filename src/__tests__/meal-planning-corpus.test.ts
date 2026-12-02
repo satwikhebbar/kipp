@@ -30,6 +30,7 @@ const REQUIRED_IDS = [
 // are covered in the hydration and agent-session suites instead.
 const DIRECT_REGRESSION_FAILURE_CODES = new Set([
   "unconfigured_cell",
+  "invalid_policy_configuration",
   "unknown_meal_definition",
   "invalid_ingredient_choice",
   "invalid_ingredient_alias",

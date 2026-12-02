@@ -103,6 +103,65 @@ it("renders complete structured catalog facts for the planning agent", () => {
   expect(quickSlotLine).not.toContain("Slow half-day snack")
 })
 
+it("renders effective typed instructions and keeps current-week rules out of the persistent claim gate", () => {
+  const actions = { onFailure: "block" as const, onUncertainty: "block" as const }
+  const rendered = renderHouseholdContext({
+    schedule: SEED_SCHEDULE,
+    profile: SEED_PROFILE,
+    weeklyInventory: { items: [], notes: [] },
+    weeklyExceptions: { items: [] },
+    request: { kind: "initial_plan", text: "Plan" },
+    customPolicies: [
+      {
+        id: "relevant-variety",
+        label: "Variety",
+        scope: "persistent",
+        value: "Repeat a dish at most twice in the plan, and only when it is marked as a favourite.",
+        rules: [
+          {
+            id: "weekly-limit",
+            type: "structured",
+            evaluator: "weekly-dish-limit-v1",
+            parameters: { maxAppearances: 3 },
+            ...actions,
+          },
+          {
+            id: "default",
+            type: "free-form",
+            instruction: "Repeat only marked favourites",
+            ...actions,
+            onTradeOff: "warn",
+          },
+        ],
+      },
+      {
+        id: "week-only",
+        label: "This week",
+        scope: "current_week",
+        value: "Superseded wording",
+        rules: [
+          { id: "week-rule", type: "free-form", instruction: "Use fresh spinach", ...actions, onTradeOff: "warn" },
+        ],
+      },
+    ],
+  })
+  expect(rendered).toContain('weekly-dish-limit-v1: {"maxAppearances":3}')
+  expect(rendered).toContain(
+    'free-form: "Repeat only marked favourites"; submit a claim using policyId relevant-variety and ruleId default',
+  )
+  expect(rendered).not.toContain("at most twice")
+  expect(rendered).not.toContain("Superseded wording")
+  const [persistent, week] = rendered.split("- Current-week policies")
+  expect(persistent).not.toContain("week-only")
+  expect(week).toContain('free-form: "Use fresh spinach"')
+  expect(week).not.toContain("submit a claim using policyId week-only")
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain("each applicable persistent free-form rule using its ruleId")
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain(
+    "each applicable persistent legacy policy using its policyId without a ruleId",
+  )
+  expect(MEAL_PLANNING_AGENT_PROMPT).toContain("Current-week policies are context only and require no claim")
+})
+
 it("requires the planner to self-check singular ingredient names", () => {
   expect(MEAL_PLANNING_AGENT_PROMPT).toContain(
     "confirm that every ingredient name you returned uses its singular canonical form",
@@ -357,7 +416,11 @@ function stubNetwork(
       const answers: Record<string, DecisionAnswer> = Object.fromEntries(
         Object.entries(body.questions).map(([id, question]) => [
           id,
-          question.type === "choice" ? { type: "choice", choice: "no_specific_evidence" } : { type: "noul", noul: 1 },
+          question.type === "choice"
+            ? id.startsWith("persistent_policy_evidence_")
+              ? { type: "choice", choice: "no_specific_evidence" }
+              : { type: "choice", choice: "supported", probabilities: { supported: 1 } }
+            : { type: "noul", noul: 1 },
         ]),
       )
       answerDecisions?.(body, answers)

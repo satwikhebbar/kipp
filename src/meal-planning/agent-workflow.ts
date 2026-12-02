@@ -37,6 +37,7 @@ import {
   mealRetryNotice,
   renderPlanLaunchMessage,
 } from "./messages"
+import { adaptLegacyPolicy } from "./policy-rules"
 import { MEAL_RETRY_CALLBACK_PREFIX, MEAL_RETRY_LIFETIME_MS, type MealRetryOutcome } from "./retry-store"
 import { validateMealSchedule } from "./schedule"
 import { mealSessionReferences } from "./session-references"
@@ -260,10 +261,30 @@ export function renderHouseholdContext(context: MealPlanContext): string {
     `- Prior-night prep allowed: ${p.priorNightPrepAllowed ? "yes" : "no"}`,
     `- Pantry baseline: ${p.pantryBaseline.join(", ") || "none"}`,
   ]
-  if (context.customPolicies.length) {
-    lines.push(`- Persistent custom policies:`)
-    for (const policy of context.customPolicies) {
-      lines.push(`    [${policy.id}] ${policy.label}: "${policy.value}"`)
+  for (const scope of ["persistent", "current_week"] as const) {
+    const policies = context.customPolicies.filter((policy) => policy.scope === scope)
+    if (policies.length) {
+      lines.push(
+        scope === "persistent"
+          ? "- Persistent custom policies:"
+          : "- Current-week policies (context only; no policy claim required):",
+      )
+      for (const policy of policies) {
+        const effective = adaptLegacyPolicy(policy)
+        lines.push(`    [${policy.id}] ${policy.label}${effective.rules === undefined ? `: "${policy.value}"` : ""}`)
+        if (Array.isArray(effective.rules))
+          for (const rule of effective.rules) {
+            if (!rule || typeof rule !== "object") continue
+            if (rule.type === "structured")
+              lines.push(
+                `      [${rule.id}] ${rule.evaluator}: ${JSON.stringify(rule.parameters)}${scope === "persistent" ? "; server evaluated" : ""}`,
+              )
+            else if (rule.type === "free-form")
+              lines.push(
+                `      [${rule.id}] free-form: "${rule.instruction}"${scope === "persistent" ? `; submit a claim using policyId ${policy.id} and ruleId ${rule.id}` : ""}`,
+              )
+          }
+      }
     }
   }
   lines.push(`- Weekly inventory: ${context.weeklyInventory.items.map(renderInventoryItem).join(", ") || "none"}`)
@@ -631,7 +652,8 @@ async function prepareMealGeneration(
       rejection = outcome
       break
     }
-  } catch {
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
     logRuntime(env, {
       workflow: generationId,
       event: "meal-retry-entry",
@@ -1490,6 +1512,7 @@ async function runRevision(
     weeklyInventory: active.plan.weeklyInventory,
     weeklyExceptions: active.plan.weeklyExceptions,
     recentPlan: revisionBaseCandidate.grid,
+    recentPolicySnapshot: active.version.evaluation.policySnapshot,
     feedbackReferencePlan: active.version.candidate.grid,
     feedbackReferenceEasyBuys: active.version.candidate.easyBuys,
     priorWeekPlan: priorWeek?.version.candidate.grid ?? null,

@@ -3,6 +3,7 @@ import { findProhibitedEasyBuys, reconcileEasyBuys } from "./easy-buys"
 import { effectiveMealSlot } from "./half-day"
 import { hydrateMealPlan, hydrateMealPlanPatch } from "./hydration"
 import { normalizeIngredient } from "./ingredient-normalization"
+import { adaptLegacyPolicy, customPolicySchema, policyClaimKey } from "./policy-rules"
 import type {
   FeedbackItem,
   MealCell,
@@ -18,6 +19,7 @@ import type {
   MealPlanSelectionPatch,
   MealSchedule,
   MealSlot,
+  PolicyRuleResult,
 } from "./types"
 
 const MAX_PRIOR_NIGHT_PREP_PER_DAY = 2
@@ -34,7 +36,7 @@ function normalizeDishName(value: string): string {
 }
 
 /** Resolve catalog primary names and aliases to one normalized dish identity. */
-function makeDishIdentity(definitions: MealDefinition[]): (name: string) => string {
+export function makeDishIdentity(definitions: MealDefinition[]): (name: string) => string {
   const canonicalByName = new Map<string, string>()
   for (const definition of definitions) {
     const canonical = normalizeDishName(definition.name)
@@ -120,7 +122,45 @@ export function evaluateMealPlanSelectionPatch(
       },
     }
   }
-  const candidate = reconcileEasyBuys(hydration.candidate, context)
+  const inherited: MealPlanCandidate["policyOutcomes"] = {}
+  const previous = new Map(
+    (context.recentPolicySnapshot ?? [])
+      .filter((policy) => policy && typeof policy === "object" && typeof policy.id === "string")
+      .map((policy) => [policy.id, adaptLegacyPolicy(policy)]),
+  )
+  for (const rawPolicy of context.customPolicies) {
+    const policy = adaptLegacyPolicy(rawPolicy)
+    const old = previous.get(policy.id)
+    if (!customPolicySchema.safeParse(policy).success) continue
+    const compatibleBaseline = old && old.scope === policy.scope && customPolicySchema.safeParse(old).success
+    if (policy.rules === undefined) {
+      if (
+        (!context.recentPolicySnapshot ||
+          (compatibleBaseline && old.rules === undefined && old.value === policy.value)) &&
+        base.policyOutcomes[policy.id]
+      )
+        inherited[policy.id] = base.policyOutcomes[policy.id]
+    } else if (
+      !context.recentPolicySnapshot &&
+      policy.id === "relevant-variety" &&
+      JSON.stringify(policy.rules) === JSON.stringify(adaptLegacyPolicy({ ...policy, rules: undefined }).rules) &&
+      base.policyOutcomes[policy.id]
+    ) {
+      inherited[policy.id] = base.policyOutcomes[policy.id]
+    } else if (compatibleBaseline && Array.isArray(old.rules)) {
+      for (const rule of policy.rules) {
+        if (rule.type !== "free-form") continue
+        const prior = old.rules.find((item) => item.id === rule.id && item.type === "free-form")
+        const key = policyClaimKey(policy.id, rule.id)
+        if (prior?.type === "free-form" && prior.instruction === rule.instruction && base.policyOutcomes[key])
+          inherited[key] = base.policyOutcomes[key]
+      }
+    }
+  }
+  const candidate = reconcileEasyBuys(
+    { ...hydration.candidate, policyOutcomes: patch.policyOutcomes ?? inherited },
+    context,
+  )
   return { ...hydration, candidate, evaluation: evaluateMealPlan(candidate, context) }
 }
 
@@ -477,7 +517,25 @@ export function evaluateMealPlan(
   )
   const favourites = new Set(profile.foodPreferences.favourites.map(dishIdentity))
   const requestedRepeats = new Set((context.requestedRepeats ?? []).map(dishIdentity))
-  const persistentPolicies = context.customPolicies.filter((policy) => policy.scope === "persistent")
+  const persistentPolicies = context.customPolicies
+    .filter((policy) => policy.scope === "persistent")
+    .map(adaptLegacyPolicy)
+  const policyRuleResults: PolicyRuleResult[] = []
+  const validPolicies = persistentPolicies.filter((policy) => {
+    const validation = customPolicySchema.safeParse(policy)
+    if (validation.success) return true
+    const issue = validation.error.issues[0]
+    const ruleIndex = issue?.path[0] === "rules" && typeof issue.path[1] === "number" ? issue.path[1] : undefined
+    const rules = Array.isArray(policy.rules) ? policy.rules : []
+    const ruleId = ruleIndex === undefined ? undefined : rules[ruleIndex]?.id
+    failures.push({
+      code: "invalid_policy_configuration",
+      policyId: policy.id,
+      ...(ruleId ? { ruleId } : {}),
+      detail: `invalid policy configuration for "${policy.id}"${ruleId ? ` rule "${ruleId}"` : ""}`,
+    })
+    return false
+  })
 
   const presentCells = new Set(refs.map((ref) => `${ref.day}\u0000${ref.slotId}`))
   const allowedCells = new Set(coverage.required.map(({ day, slotId }) => `${day}\u0000${slotId}`))
@@ -662,14 +720,36 @@ export function evaluateMealPlan(
       detail: `dish "${dish}" is repeated without a favourite or requested-repeat exemption`,
     })
   }
-  if (persistentPolicies.some((policy) => policy.id === "relevant-variety")) {
-    for (const [dish, count] of weekDishCounts) {
-      if (count > 2) {
-        failures.push({
-          code: "dish_repeated",
-          detail: `dish "${dishLabels.get(dish) ?? dish}" appears ${count} times; relevant variety allows at most two appearances`,
-        })
-      }
+  for (const policy of validPolicies) {
+    for (const rule of policy.rules ?? []) {
+      if (rule.type !== "structured") continue
+      const violations = [...weekDishCounts]
+        .filter(([, count]) => count > rule.parameters.maxAppearances)
+        .map(([identity, count]) => ({
+          dish: dishLabels.get(identity) ?? identity,
+          count,
+          limit: rule.parameters.maxAppearances,
+          cells: refs
+            .filter((ref) => dishIdentity(ref.cell.dish) === identity)
+            .map(({ day, slotId }) => ({ day, slot: slotId })),
+        }))
+      const disposition = violations.length ? rule.onFailure : "none"
+      policyRuleResults.push({
+        policyId: policy.id,
+        ruleId: rule.id,
+        evaluator: rule.evaluator,
+        verdict: violations.length ? "violated" : "satisfied",
+        disposition,
+        evidence: violations,
+      })
+      if (disposition === "block")
+        for (const violation of violations)
+          failures.push({
+            code: "dish_repeated",
+            policyId: policy.id,
+            ruleId: rule.id,
+            detail: `dish "${violation.dish}" appears ${violation.count} times; limit is ${violation.limit}`,
+          })
     }
   }
 
@@ -690,13 +770,19 @@ export function evaluateMealPlan(
     }
   }
 
-  for (const policy of persistentPolicies) {
-    if (!Object.hasOwn(candidate.policyOutcomes, policy.id) || !candidate.policyOutcomes[policy.id]) {
-      failures.push({
-        code: "missing_policy_outcome",
-        detail: `no recorded outcome for persistent policy "${policy.id}"`,
-      })
-    }
+  for (const policy of validPolicies) {
+    const claimKeys =
+      policy.rules === undefined
+        ? [policy.id]
+        : policy.rules.filter((rule) => rule.type === "free-form").map((rule) => policyClaimKey(policy.id, rule.id))
+    for (const key of claimKeys)
+      if (!Object.hasOwn(candidate.policyOutcomes, key) || !candidate.policyOutcomes[key]) {
+        failures.push({
+          code: "missing_policy_outcome",
+          policyId: policy.id,
+          detail: `no recorded outcome for persistent policy rule "${key}"`,
+        })
+      }
   }
 
   const feedbackItems = context.feedbackItems ?? []
@@ -781,5 +867,10 @@ export function evaluateMealPlan(
     return compareOptional(a.detail, b.detail)
   })
 
-  return { pass: failures.length === 0, failures, measurements }
+  return {
+    pass: failures.length === 0,
+    failures,
+    measurements,
+    ...(policyRuleResults.length ? { policyRuleResults } : {}),
+  }
 }

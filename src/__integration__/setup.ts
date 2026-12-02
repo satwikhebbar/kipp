@@ -273,7 +273,9 @@ export function createFakeNetwork(config?: FakeNetworkConfig): FakeNetwork {
         Object.entries(body.questions ?? {}).map(([id, question]) => [
           id,
           question.type === "choice"
-            ? { type: "choice", choice: "", probabilities: {} }
+            ? id.startsWith("persistent_policy_")
+              ? { type: "choice", choice: "supported", probabilities: { supported: 0.99 } }
+              : { type: "choice", choice: "", probabilities: {} }
             : question.type === "score"
               ? { type: "score", score: 0, probabilities: {} }
               : { type: "noul", noul: 0.99 },

@@ -307,7 +307,7 @@ describe("createInMemoryMealPlanningStore", () => {
     )
     expect((await store.loadOrCreateProfile(CHAT)).configurationVersion).toBe(4)
 
-    const customized = await store.loadOrCreateProfile(CHAT)
+    const customized = backend === "D1" ? await store.loadOrCreateProfile(CHAT) : initial
     customized.customPolicies = customized.customPolicies.map((policy) =>
       policy.id === "cheat-day" ? { ...policy, value: "Keep my Friday rule" } : policy,
     )
@@ -325,7 +325,7 @@ describe("createInMemoryMealPlanningStore", () => {
 
   it.each(
     (["in-memory", "D1"] as const).flatMap((backend) =>
-      (["id", "label", "scope", "removed"] as const).map((customization) => [backend, customization] as const),
+      (["id", "label", "scope", "rules", "removed"] as const).map((customization) => [backend, customization] as const),
     ),
   )("preserves a customized or removed legacy Friday policy (%s, %s)", async (backend, customization) => {
     const { db, d1 } = createD1TestDb()
@@ -339,6 +339,22 @@ describe("createInMemoryMealPlanningStore", () => {
       const legacy = { ...policy, value: legacyValue }
       if (customization === "id") return [{ ...legacy, id: "family-friday-policy" }]
       if (customization === "label") return [{ ...legacy, label: "Our Friday plan" }]
+      if (customization === "rules")
+        return [
+          {
+            ...legacy,
+            rules: [
+              {
+                id: "limit",
+                type: "structured" as const,
+                evaluator: "weekly-dish-limit-v1" as const,
+                parameters: { maxAppearances: 2 },
+                onFailure: "block" as const,
+                onUncertainty: "warn" as const,
+              },
+            ],
+          },
+        ]
       return [{ ...legacy, scope: "current_week" as const }]
     })
     const nextVersion = initial.configurationVersion + 1
@@ -1980,6 +1996,53 @@ describe.each([
     },
   ],
 ] as const)("Mini App durable contracts (%s)", (_name, makeStore) => {
+  it("round-trips immutable policy snapshots and rule results across plan versions", async () => {
+    const store = await makeStore()
+    const snapshot = [
+      {
+        id: "custom",
+        label: "Original label",
+        scope: "persistent" as const,
+        value: "Original",
+        rules: [
+          {
+            id: "default",
+            type: "free-form" as const,
+            instruction: "Original",
+            onFailure: "block" as const,
+            onUncertainty: "warn" as const,
+            onTradeOff: "warn" as const,
+          },
+        ],
+      },
+    ]
+    const result = {
+      ...evaluation(),
+      policySnapshot: snapshot,
+      policyRuleResults: [
+        {
+          policyId: "custom",
+          ruleId: "default",
+          evaluator: "free-form",
+          verdict: "supported" as const,
+          disposition: "none" as const,
+        },
+      ],
+    }
+    await createPlan(store, createInput({ evaluation: result }))
+    snapshot[0].label = "Changed after save"
+    expect((await store.activePlan(CHAT))?.version.evaluation.policySnapshot?.[0].label).toBe("Original label")
+    const revisedSnapshot = [{ ...snapshot[0], label: "Revision label" }]
+    const promoted = await store.promotePlanVersion(
+      promoteInput({ evaluation: { ...result, policySnapshot: revisedSnapshot } }),
+    )
+    expect(promoted.ok).toBe(true)
+    expect((await store.activePlan(CHAT))?.version.evaluation).toMatchObject({
+      policySnapshot: revisedSnapshot,
+      policyRuleResults: result.policyRuleResults,
+    })
+  })
+
   it("saves full profile configuration with an optimistic version CAS", async () => {
     const store = await makeStore()
     const original = await store.loadOrCreateProfile(CHAT)
@@ -2012,6 +2075,40 @@ describe.each([
     })
     expect(stale).toEqual({ ok: false, reason: "conflict" })
     expect((await store.loadOrCreateProfile(CHAT)).profile.dietaryExclusions).toEqual(edited.dietaryExclusions)
+  })
+
+  it("round-trips composed and current-week rules through configuration saves", async () => {
+    const store = await makeStore()
+    const original = await store.loadOrCreateProfile(CHAT)
+    const policies = [
+      ...original.customPolicies,
+      {
+        id: "week-rule",
+        label: "This week",
+        scope: "current_week" as const,
+        value: "Keep it simple",
+        rules: [
+          {
+            id: "default",
+            type: "free-form" as const,
+            instruction: "Keep it simple",
+            onFailure: "warn" as const,
+            onUncertainty: "block" as const,
+            onTradeOff: "warn" as const,
+          },
+        ],
+      },
+    ]
+    const saved = await store.saveMealProfileConfiguration({
+      chatId: CHAT,
+      expectedVersion: original.configurationVersion,
+      profile: original.profile,
+      customPolicies: policies,
+      schedule: original.schedule,
+      location: original.location,
+    })
+    expect(saved.ok).toBe(true)
+    expect((await store.loadOrCreateProfile(CHAT)).customPolicies).toEqual(policies)
   })
 
   it("allows only one concurrent save using the same profile version", async () => {

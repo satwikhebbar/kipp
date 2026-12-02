@@ -26,6 +26,7 @@ export interface EasyBuyClassification {
   policyOutcomes: PersistentPolicyClassification[]
   unaddressedFeedback: FeedbackClassification[]
   unverifiedFeedback: FeedbackClassification[]
+  typedPolicyResults?: TypedPolicyClassification[]
   usage: DecisionUsage
   /** Checks without a usable primary answer, eligible for retry. */
   unavailable?: { easyBuys: string[]; packedMeals: PackedMealCheck[]; feedbackChecks: FeedbackCheck[] }
@@ -57,9 +58,15 @@ export interface ClarificationExchange {
 /** A persistent outcome claim and the complete hydrated plan evidence used to judge it. */
 export interface PersistentPolicyCheck {
   policyId: string
+  ruleId?: string
+  claimKey?: string
+  onFailure?: "block" | "warn"
+  onUncertainty?: "block" | "warn"
+  onTradeOff?: "block" | "warn"
+  favouriteMarkers?: Record<string, boolean>
   label: string
   value: string
-  outcome: "satisfied" | "trade-off"
+  outcome: "satisfied" | "trade-off" | "needs-clarification"
   rationale: string
   clarificationExchanges?: readonly ClarificationExchange[]
   easyBuys: readonly string[]
@@ -68,6 +75,7 @@ export interface PersistentPolicyCheck {
     day: string
     slot: string
     dish: string
+    identity?: string
     ingredients: readonly string[]
     cookMinutes: number
     priorNightPrep: boolean
@@ -76,6 +84,7 @@ export interface PersistentPolicyCheck {
     day: string
     slot: string
     dish: string
+    identity?: string
     ingredients: readonly string[]
     cookMinutes: number
     priorNightPrep: boolean
@@ -83,6 +92,13 @@ export interface PersistentPolicyCheck {
     packedSlot?: boolean
     packedFood?: { suitable: boolean; dry: boolean }
   }[]
+}
+
+export interface TypedPolicyClassification {
+  policyId: string
+  ruleId: string
+  verdict: "supported" | "contradicted" | "uncertain"
+  score?: number
 }
 
 type PolicyFact = "morning-cooking" | "prior-night-prep" | "prior-week-repeat" | "easy-buy" | "packed-food-not-dry"
@@ -100,6 +116,7 @@ export interface PolicyVerificationDiagnostic {
     | PolicyFact
     | PolicyGap
     | "claim-supported"
+    | "claim-contradicted"
     | "parent-clarification"
     | "ambiguous-score"
     | "missing-evidence-choice"
@@ -357,6 +374,7 @@ export function createEasyBuyClassifier(
       })
       const policyEvidence: Record<string, unknown> = {}
       const policyOptions = persistentPolicies.map((policy, index) => {
+        if (policy.ruleId) return new Map<string, PolicyEvidence>()
         const questionId = `persistent_policy_${index}`
         policyEvidence[questionId] = {
           policyId: policy.policyId,
@@ -404,6 +422,37 @@ export function createEasyBuyClassifier(
           },
         }
         return options
+      })
+      persistentPolicies.forEach((policy, index) => {
+        if (!policy.ruleId) return
+        questions[`persistent_policy_${index}`] = {
+          type: "choice",
+          instructions: {
+            question:
+              "Assess the recorded outcome and rationale against the plan. For a trade-off, supported means affirmative evidence verifies the actual compromise and rationale. Select uncertain whenever evidence is missing, ambiguous, or conflicting.",
+            policy: policy.value,
+            recordedOutcome: policy.outcome,
+            rationale: policy.rationale,
+            clarificationExchanges: policy.clarificationExchanges ?? [],
+            favouriteMarkers: policy.favouriteMarkers,
+            planCells: policy.planCells,
+            priorWeekPlanCells: policy.priorWeekPlanCells,
+            weeklyInventory: policy.weeklyInventory,
+            easyBuys: policy.easyBuys,
+          },
+          criteria: {
+            supported:
+              policy.outcome === "trade-off"
+                ? "Affirmative evidence verifies the recorded compromise and its rationale."
+                : "Affirmative evidence shows the plan meets the rule.",
+            contradicted:
+              policy.outcome === "trade-off"
+                ? "Affirmative evidence disproves the recorded compromise or rationale, not merely that the rule is compromised."
+                : "Affirmative evidence shows a concrete violation, including a repeated dish marked not favourite when repetition requires a favourite.",
+            uncertain:
+              "Evidence is missing, ambiguous, or conflicting, so neither compliance nor violation can be established.",
+          },
+        }
       })
       feedbackChecks.forEach((check, index) => {
         questions[`feedback_${index}`] = {
@@ -488,15 +537,53 @@ export function createEasyBuyClassifier(
           })
         }
       })
-      const policyOutcomes = persistentPolicies.map((policy, index) =>
-        classifyPolicyOutcome(
-          policy,
-          result.answers[`persistent_policy_${index}`],
-          result.answers[`persistent_policy_evidence_${index}`],
-          policyOptions[index],
-          threshold,
-        ),
-      )
+      const typedPolicyResults: TypedPolicyClassification[] = []
+      const policyOutcomes = persistentPolicies.map((policy, index): PersistentPolicyClassification => {
+        const answer = result.answers[`persistent_policy_${index}`]
+        if (!policy.ruleId)
+          return classifyPolicyOutcome(
+            policy,
+            answer,
+            result.answers[`persistent_policy_evidence_${index}`],
+            policyOptions[index],
+            threshold,
+          )
+        const probability = answer?.type === "choice" ? answer.probabilities?.[answer.choice] : undefined
+        const score = isProbability(probability) ? probability : undefined
+        const verdict =
+          answer?.type === "choice" &&
+          (answer.choice === "supported" || answer.choice === "contradicted") &&
+          score !== undefined &&
+          score >= threshold
+            ? answer.choice
+            : "uncertain"
+        typedPolicyResults.push({
+          policyId: policy.policyId,
+          ruleId: policy.ruleId,
+          verdict,
+          ...(score === undefined ? {} : { score }),
+        })
+        const usable =
+          answer?.type === "choice" &&
+          (answer.choice === "uncertain" ||
+            ((answer.choice === "supported" || answer.choice === "contradicted") && score !== undefined))
+        return {
+          policyId: policy.policyId,
+          label: policy.label,
+          verdict: usable ? verdict : "verifier-error",
+          reason: usable
+            ? verdict === "supported"
+              ? "claim-supported"
+              : verdict === "contradicted"
+                ? "claim-contradicted"
+                : "ambiguous-score"
+            : answer === undefined
+              ? "missing-primary-answer"
+              : "invalid-primary-answer",
+          ...(score === undefined ? {} : { score }),
+          detail: `policy "${policy.policyId}" rule "${policy.ruleId}" is ${verdict}`,
+        }
+      })
       const unaddressedFeedback: FeedbackClassification[] = []
       const unverifiedFeedback: FeedbackClassification[] = []
       feedbackChecks.forEach((check, index) => {
@@ -524,6 +611,7 @@ export function createEasyBuyClassifier(
         unsuitablePackedMeals,
         unverifiedPackedMeals,
         policyOutcomes,
+        typedPolicyResults,
         unaddressedFeedback,
         unverifiedFeedback,
         unavailable,

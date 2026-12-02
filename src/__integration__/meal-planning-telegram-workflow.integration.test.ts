@@ -701,6 +701,28 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it.each([
+    "meal-retry-load-profile-0",
+    "meal-retry-admit-0",
+  ])("leaves the retry unsettled when %s is interrupted", async (interruptedStep) => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === interruptedStep) throw new Error("Aborting engine: User called pause")
+      return fn()
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("Aborting engine: User called pause")
+    expect(step.do.mock.calls.map(([name]) => name)).not.toContain("meal-retry-settle-rejection")
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("pending")
+  })
+
   it("reconciles a retry that exhausted its pre-entry and settlement steps before it could take the lease", async () => {
     const { env, db, network } = runtimeEnv({})
     const wf = mealWorkflowBinding()
@@ -1413,12 +1435,14 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       outboundService: async (request: Request) => {
         const url = new URL(request.url)
         if (url.hostname === "openrouter.ai" && url.pathname === "/api/alpha/decisions") {
-          const body = (await request.json()) as { questions?: Record<string, { type: string }> }
+          const body = (await request.json()) as { questions?: Record<string, { type?: string }> }
           const answers = Object.fromEntries(
             Object.entries(body.questions ?? {}).map(([id, question]) => [
               id,
               question.type === "choice"
-                ? { type: "choice", choice: "no_specific_evidence" }
+                ? id.startsWith("persistent_policy_evidence_")
+                  ? { type: "choice", choice: "no_specific_evidence" }
+                  : { type: "choice", choice: "supported", probabilities: { supported: 0.99 } }
                 : { type: "noul", noul: 0.99 },
             ]),
           )
