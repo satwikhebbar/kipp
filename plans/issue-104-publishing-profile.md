@@ -39,3 +39,9 @@ Give the single deployment user a stable profile associating the configured Tele
 
 - **database — matched:** an additive D1 table creates persistent user identity and destination records, with explicit create-only migration, retention, updates and operator recovery as described above.
 - **ux — matched:** setup and migration become authenticated profile operations; missing or changed destinations block publishing with new guidance, and review messages expose the destination and require fresh review after a change.
+
+## Implementation Iterations and Review Budget
+
+Iteration count: 1. Review budget: 6 changes_requested retries total, comprising three for the implementation iteration and three reserved for PR feedback.
+
+1. Implement and verify the complete plan: profile persistence and protected operations, trusted identity and review-bound destination checks for both workflows, migration and rollout documentation, and the specified deterministic and applicable live checks.
