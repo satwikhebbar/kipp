@@ -37,6 +37,6 @@ For Notes, resolve the profile before discovery, retain its identity/owner assoc
 
 ## Implementation Iterations
 
-Iteration count: 1. Review budget: 6 changes-requested retries in total, including three for this iteration and three reserved for PR feedback. Initial submissions and approvals do not consume retries.
+Iteration count: 1. Review budget: 6 changes-requested retries in total. The review budget allows three changes-requested retries for this iteration and reserves three for PR feedback. Initial submissions and approvals do not consume retries.
 
 1. Implement the complete profile, setup and migration/cutover documentation, integrate both publishing paths with reviewed snapshots and fail-closed checks, and run the planned verification. Submit the complete change for review.
