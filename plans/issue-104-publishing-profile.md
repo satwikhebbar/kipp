@@ -32,3 +32,9 @@ For Notes, resolve the profile before discovery, retain its identity/owner assoc
 
 - **database — matches:** adds a durable D1 profile and defines creation, migration, retention, deletion and rollback. Operator import and cutover are deliberate, and production execution is outside this plan's authorization.
 - **ux — matches:** adds authenticated setup and changes missing configuration, destination changes and stale approval recovery messages and workflows for both publishing paths.
+
+## Implementation Iterations
+
+Iteration count: 1. Review budget: 6 changes-requested retries in total, including three for this iteration and three reserved for PR feedback. Initial submissions and approvals do not consume retries.
+
+1. Implement the complete profile, setup and migration/cutover documentation, integrate both publishing paths with reviewed snapshots and fail-closed checks, and run the planned verification. Submit the complete change for review.
