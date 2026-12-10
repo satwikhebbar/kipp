@@ -30,12 +30,18 @@ does not accidentally remove it.
 4. If the change adds a Durable Object, workflow, or cron, update the tracked
    `wrangler.prod.toml` in the same change. Durable Object migrations are
    append-only: retain every prior migration tag.
-5. Run `pnpm deploy:check`. It validates the runtime-variable contract, blocks
-   unsafe production TOML changes, and performs a Wrangler dry-run.
+5. Provision each production D1 database and set its real database ID in
+   `wrangler.prod.toml`. Run `pnpm deploy:check`; it rejects missing, malformed
+   and placeholder IDs, validates the runtime-variable contract, blocks unsafe
+   production TOML changes, and performs a Wrangler dry-run.
 
-`pnpm run deploy` runs `deploy:check`, applies only pending D1 migrations to
-`MEAL_PLANNING_DB` and `APP_DB` with `--remote`, then uploads the Worker. A migration failure
-stops the upload. `deploy:check` is read-only for the production database. Never
+`pnpm run deploy` runs `deploy:check`, confirms both remote D1 databases exist
+with read-only `wrangler d1 info` calls, applies only pending migrations to
+`MEAL_PLANNING_DB` and `APP_DB` with `--remote`, then uploads the Worker. The
+preflight checks both databases before either migration; a missing or
+unreachable database stops the operation before stored data is changed. A
+migration failure stops the upload. `deploy:check` does not connect to or mutate
+production databases. Never
 put a secret in the production TOML, repository, test fixtures, or logs.
 
 ## Notes through Buffer

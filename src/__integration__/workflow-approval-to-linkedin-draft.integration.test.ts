@@ -139,6 +139,47 @@ describe("workflow-approval-to-linkedin-draft", () => {
       await harness.dispose()
     }
   }, 30_000)
+
+  it("rejects an approval after restart when the reviewed LinkedIn destination has changed", async () => {
+    const harness = await createWorkflowSanity({ model: scriptedLinkedIn, persistent: true })
+    try {
+      expect(await harness.message("/generate 1")).toBe(200)
+      const review = await harness.waitMessage(/^Draft for idea/)
+      const keyboard = review.replyMarkup?.inline_keyboard as Array<Array<{ text: string; callback_data?: string }>>
+      const approve = keyboard.flat().find((button) => /^Approve/.test(button.text))
+      if (!approve?.callback_data) throw new Error("Missing LinkedIn approval callback")
+      await harness.until(() =>
+        harness.state.registrations.find((item) => item.callbackToken === approve.callback_data),
+      )
+      expect(harness.state.linkedinWrites).toHaveLength(0)
+
+      await harness.reboot()
+      await harness.setLinkedInAuthorUrn("urn:li:person:changed")
+      expect(
+        await harness.update({
+          callback_query: {
+            id: "replay-approval",
+            from: { id: 42 },
+            message: { message_id: review.messageId, chat: { id: 100 } },
+            data: approve.callback_data,
+          },
+        }),
+      ).toBe(200)
+      await harness.waitStatus("linkedin")
+
+      expect(harness.state.linkedinWrites).toHaveLength(0)
+      expect(harness.network.getState().notionPages.get("page_1")?.status).toBe("awaiting-feedback")
+      expect(
+        harness.network
+          .getState()
+          .telegramMessages.some((message) => message.text.includes("destination or owner changed after this review")),
+      ).toBe(true)
+      expect(harness.state.failures).toEqual([])
+    } finally {
+      await harness.dispose()
+    }
+  }, 30_000)
+
   it("generates draft, notifies, publishes to LinkedIn, and archives on approval", async () => {
     const { fetch, getState } = createFakeNetwork({
       notionPages: [RAW_PAGE],

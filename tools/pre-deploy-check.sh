@@ -2,6 +2,7 @@
 set -euo pipefail
 
 node tools/verify-runtime-config.mjs
+node tools/check-production-d1-bindings.mjs
 
 echo "Reminder: Wrangler does not yet support observability.redact_query_string in TOML."
 echo "          After a live upload, verify in Cloudflare Dashboard that query-string redaction is enabled."

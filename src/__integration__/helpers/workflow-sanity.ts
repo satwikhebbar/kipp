@@ -184,7 +184,11 @@ export async function createWorkflowSanity(options: {
     compatibilityDate: "2026-07-08",
     log: new Log(LogLevel.ERROR),
     ...(persistence
-      ? { workflowsPersist: join(persistence, "workflows"), durableObjectsPersist: join(persistence, "objects") }
+      ? {
+          workflowsPersist: join(persistence, "workflows"),
+          durableObjectsPersist: join(persistence, "objects"),
+          d1Persist: join(persistence, "d1"),
+        }
       : {}),
     bindings: {
       ...(options.notesWritingRetries !== undefined
@@ -503,6 +507,19 @@ export async function createWorkflowSanity(options: {
         `https://kipp.test/__test/buffer-grant?nearExpiry=${nearExpiry}&account=${encodeURIComponent(accountId)}`,
       )
       if (!response.ok) throw new Error("Could not update synthetic Buffer grant")
+    },
+    setLinkedInAuthorUrn: async (authorUrn: string) => {
+      const db = await runtime.getD1Database("APP_DB")
+      await db
+        .prepare("UPDATE user_profile SET destinations_json = ? WHERE singleton_key = 'primary'")
+        .bind(
+          JSON.stringify({
+            version: 1,
+            linkedin: { authorUrn },
+            buffer: { substackChannelId: "buffer-channel" },
+          }),
+        )
+        .run()
     },
     until,
     update,
