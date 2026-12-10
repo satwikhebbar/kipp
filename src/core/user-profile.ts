@@ -80,12 +80,22 @@ export function telegramBotId(token: string): string {
 /** Validates an IANA timezone while permitting the legacy unset state. */
 function timezoneIsValid(value: string | null): boolean {
   if (value === null) return true
+  if (value !== "UTC" && !value.includes("/")) return false
   try {
     new Intl.DateTimeFormat("en", { timeZone: value })
     return true
   } catch {
     return false
   }
+}
+
+/** Reads revision metadata without decoding configuration, for protected operator recovery only. */
+export async function getStoredProfileRevision(env: Env): Promise<number | null> {
+  if (!env.APP_DB) throw new ProfileConfigurationError("The Kipp application database is unavailable.")
+  const row = await env.APP_DB.prepare("SELECT revision FROM user_profile WHERE singleton_key = 'primary'")
+    .bind()
+    .first<{ revision: number }>()
+  return row?.revision ?? null
 }
 
 /** Decodes and validates the persisted profile, failing closed on corrupt data. */

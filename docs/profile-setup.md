@@ -42,15 +42,29 @@ the current `expectedRevision`; it cannot change the profile ID or owner.
 Unknown fields, invalid versions, malformed values, and stale revisions fail
 closed. The endpoint does not accept credentials.
 
+If the stored profile JSON is invalid, the protected GET returns
+`{"profile":null,"invalid":true,"revision":N}` so the operator can replace
+the row with a revision-checked PUT. Normal workflow consumers continue to fail
+closed while this recovery is pending.
+
 The standalone `scripts/migrate-to-notion` importer is a separate one-time CLI,
 not a Worker runtime. If you run it, provide `NOTION_IMPORT_DATA_SOURCE_ID`
 from the protected profile response as its explicit import target.
 
-For profile writes, prepare a short-lived local JSON file with mode `0600`, send
-it to the protected HTTPS endpoint with `curl --data-binary @<file>`, then remove
-the file. Do not place actual profile values in source control, command
-arguments, shell history, or logs. Verify through the protected GET and delete
-the temporary file after confirming the values.
+For profile writes, prepare a short-lived local JSON file with mode `0600`. Use
+the same pattern for POST migration or PUT replacement (the PUT document must
+include `expectedRevision`):
+
+```sh
+curl --fail-with-body --request POST "$KIPP_PROFILE_URL" \
+  --header 'Content-Type: application/json' \
+  --data-binary @profile.json
+```
+
+Run it with an authorized Cloudflare Access session. Do not place actual
+profile values in source control, command arguments, shell history, or logs.
+Verify through the protected GET and delete the temporary file after confirming
+the values.
 
 ## Existing deployment migration
 

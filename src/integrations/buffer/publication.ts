@@ -26,7 +26,7 @@ interface PublicationRecord {
 }
 
 /** Confirms the reviewed owner, bot and channel still match the persisted profile. */
-async function approvedProfileMatches(env: Env, approved: ApprovedPublication): Promise<boolean> {
+async function approvedProfileMatches(env: Env, approved: ApprovedPublication): Promise<boolean | null> {
   try {
     const profile = await getUserProfile(env)
     return Boolean(
@@ -39,7 +39,7 @@ async function approvedProfileMatches(env: Env, approved: ApprovedPublication): 
         profile.destinations.buffer?.substackChannelId === approved.command.destination.channelId,
     )
   } catch {
-    return false
+    return null
   }
 }
 
@@ -122,7 +122,15 @@ export class BufferPublicationDO implements DurableObject {
           action.receivedAtMs >= initial.approved.deadlineMs
         )
           return new Response("Invalid Retry", { status: 409 })
-        if (!(await approvedProfileMatches(this.env, initial.approved)))
+        const profileMatches = await approvedProfileMatches(this.env, initial.approved)
+        if (profileMatches === null)
+          return Response.json({
+            kind: "rejected",
+            reason: "profile-unavailable",
+            repair: "configuration",
+            ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
+          })
+        if (!profileMatches)
           return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
         const latest = this.read()
         if (!latest || latest.approved.fingerprint !== initial.approved.fingerprint)
@@ -261,9 +269,11 @@ export class BufferPublicationDO implements DurableObject {
       this.finish(record, { kind: "rejected", reason, repair })
     if (Date.now() >= approved.deadlineMs) return reject("review-expired", "none")
     if (!isNoteTimingFuture(approved.command.timing)) return reject("schedule-elapsed", "none")
-    const profile = await getUserProfile(this.env).catch(() => null)
-    if (!profile || !(await approvedProfileMatches(this.env, approved)))
-      return reject("destination-changed", "configuration")
+    const profileMatches = await approvedProfileMatches(this.env, approved)
+    if (profileMatches === null) return reject("profile-unavailable", "configuration")
+    if (!profileMatches) return reject("destination-changed", "configuration")
+    const profile = await getUserProfile(this.env)
+    if (!profile) return reject("destination-changed", "configuration")
     let access: Awaited<ReturnType<ReturnType<typeof createTokenVault>["acquireBufferAccess"]>>
     try {
       access = await createTokenVault(this.env).acquireBufferAccess()

@@ -3,7 +3,7 @@ import { deterministicWorkflowId, startDeterministicWorkflow, startEditWorkflow 
 import { createIdeaIngest } from "../core/idea-ingest"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { CALENDAR_INVITE_CALLBACK_PREFIX, calendarInviteEventType, type Env, INTERACTION_KIND } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { createProfileNotionClient, NotionError } from "../integrations/notion"
 import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integrations/telegram"
 import { createIdeaManager, parseIdeaId } from "../linkedin/ideas/manager"
@@ -492,7 +492,13 @@ async function handleBoundaryError(env: Env, chatId: number | undefined, err: un
   )
   if (env.TELEGRAM_BOT_TOKEN && chatId !== undefined) {
     await createTelegramClient(env.TELEGRAM_BOT_TOKEN)
-      .sendMessage(chatId, userFacingFailureMessage(err), { signal: AbortSignal.timeout(TELEGRAM_NOTIFY_TIMEOUT_MS) })
+      .sendMessage(
+        chatId,
+        err instanceof ProfileConfigurationError
+          ? "Kipp profile or Notion source setup needs attention. Please contact the operator."
+          : userFacingFailureMessage(err),
+        { signal: AbortSignal.timeout(TELEGRAM_NOTIFY_TIMEOUT_MS) },
+      )
       .catch(() => {})
   }
   return new Response("OK")

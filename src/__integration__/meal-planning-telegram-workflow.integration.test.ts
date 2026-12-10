@@ -741,9 +741,13 @@ describe("agent-centered meal-planning Telegram integration", () => {
 
     mockGenerate.mockClear()
     const step = liveStep()
-    step.do.mockRejectedValue(new Error("D1 unavailable after durable retries"))
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") return fn()
+      throw new Error("D1 unavailable after durable retries")
+    })
     await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("D1 unavailable")
     expect(step.do.mock.calls.map(([name]) => name)).toEqual([
+      "meal-planning-time-zone",
       "meal-retry-load-profile-0",
       "meal-retry-settle-rejection",
     ])

@@ -116,6 +116,7 @@ export async function createWorkflowSanity(options: {
   skipBufferGrant?: boolean
   userTurnLimit?: number
   timeZone?: string | null
+  bufferChannelId?: string | null
   bufferResult?: (input: WireBody) => WireBody
   notesRouterFault?: "resolve" | "ack"
   loseNotesSubmitCheckpoint?: boolean
@@ -413,7 +414,9 @@ export async function createWorkflowSanity(options: {
         JSON.stringify({
           version: 1,
           linkedin: { authorUrn: "urn:li:person:synthetic" },
-          buffer: { substackChannelId: "buffer-channel" },
+          ...(options.bufferChannelId === null
+            ? {}
+            : { buffer: { substackChannelId: options.bufferChannelId ?? "buffer-channel" } }),
         }),
         options.timeZone === null ? null : (options.timeZone ?? "Asia/Kolkata"),
         JSON.stringify({
@@ -426,7 +429,13 @@ export async function createWorkflowSanity(options: {
       )
       .run()
   }
-  await initializeProfileDb()
+  try {
+    await initializeProfileDb()
+  } catch (error) {
+    await runtime.dispose()
+    if (persistence) await rm(persistence, { recursive: true, force: true })
+    throw error
+  }
   const timer = setTimeout(
     () => abort.abort(new Error("Scenario wall-clock budget exceeded")),
     Math.max(0, deadline - Date.now()),
@@ -519,6 +528,20 @@ export async function createWorkflowSanity(options: {
             buffer: { substackChannelId: "buffer-channel" },
           }),
         )
+        .run()
+    },
+    setBufferChannelId: async (channelId: string) => {
+      const db = await runtime.getD1Database("APP_DB")
+      const row = await db
+        .prepare("SELECT destinations_json FROM user_profile WHERE singleton_key = 'primary'")
+        .first<{ destinations_json: string }>()
+      const destinations = JSON.parse(row?.destinations_json ?? "{}") as Record<string, unknown>
+      destinations.buffer = { substackChannelId: channelId }
+      await db
+        .prepare(
+          "UPDATE user_profile SET destinations_json = ?, revision = revision + 1 WHERE singleton_key = 'primary'",
+        )
+        .bind(JSON.stringify(destinations))
         .run()
     },
     until,

@@ -58,7 +58,7 @@ migrations_dir = "migrations"
 [[d1_databases]]
 binding = "APP_DB"
 database_name = "kipp-app"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "00000000-0000-0000-0000-000000000001"
 migrations_dir = "app-migrations"
 
 # KV cache for optional recipe-video enrichment (24 h per-key expiry; set in

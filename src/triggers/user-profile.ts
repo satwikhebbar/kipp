@@ -1,6 +1,7 @@
 import type { Env } from "../core/types"
 import {
   createMigratedProfile,
+  getStoredProfileRevision,
   getUserProfile,
   replaceUserProfile,
   telegramBotId,
@@ -23,7 +24,14 @@ export async function handleUserProfile(request: Request, env: Env): Promise<Res
   if (request.method === "GET") {
     try {
       return reply({ profile: await getUserProfile(env) })
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.name === "ProfileConfigurationError") {
+        try {
+          return reply({ profile: null, invalid: true, revision: await getStoredProfileRevision(env) }, HTTP_STATUS.OK)
+        } catch {
+          // Fall through to the storage-unavailable response.
+        }
+      }
       return reply({ error: "Profile storage is unavailable." }, HTTP_STATUS.SERVICE_UNAVAILABLE)
     }
   }
@@ -87,9 +95,13 @@ export async function handleUserProfile(request: Request, env: Env): Promise<Res
       )
     return reply({ profile })
   } catch (error) {
+    const validationError =
+      error instanceof Error && (error.name === "ZodError" || error.name === "ProfileConfigurationError")
     return reply(
-      { error: error instanceof Error ? error.message : "Profile could not be saved." },
-      HTTP_STATUS.BAD_REQUEST,
+      {
+        error: validationError ? error.message : "Profile storage is unavailable; verify the profile before retrying.",
+      },
+      validationError ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.SERVICE_UNAVAILABLE,
     )
   }
 }

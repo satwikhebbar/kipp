@@ -250,6 +250,26 @@ it("asks only for channel repair before drafting and resumes the original invoca
   }
 }, 30_000)
 
+it("allows a missing channel to be configured before Continue and pins it after connection", async () => {
+  const h = await createWorkflowSanity({ model, bufferChannelId: null })
+  try {
+    await h.message("/note Keep the original thought.")
+    const connection = await h.waitMessage(/needs a Buffer channel in the Kipp profile/)
+    expect(h.state.modelCalls).toBe(0)
+    await h.setBufferChannelId("buffer-channel")
+    await h.click(connection, /^Continue$/)
+    const review = await h.waitMessage(/─── Note ───/)
+    expect(h.state.modelCalls).toBe(1)
+    await h.setBufferChannelId("replacement-channel")
+    await h.click(review, /^Publish$/)
+    await h.waitStatus("notes")
+    await h.waitMessage(/profile or Buffer destination changed/)
+    expect(h.state.bufferWrites).toHaveLength(0)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
 it.each([
   "resolve",
   "ack",

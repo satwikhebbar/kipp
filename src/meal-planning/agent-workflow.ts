@@ -435,7 +435,10 @@ export async function runAgentCenteredMealPlanningWorkflow(
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "meal-planning-workflow-run", outcome: "started" })
   const store = createStore(env)
-  const timezone = (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT
+  const timezone = (await step.do(
+    "meal-planning-time-zone",
+    async () => (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
+  )) as string
 
   const admission = await prepareMealGeneration(env, step, event, store, timezone)
   if (!admission) return
