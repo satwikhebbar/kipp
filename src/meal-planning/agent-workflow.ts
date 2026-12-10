@@ -435,16 +435,24 @@ export async function runAgentCenteredMealPlanningWorkflow(
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "meal-planning-workflow-run", outcome: "started" })
   const store = createStore(env)
-  const timezone = (await step.do(
-    "meal-planning-time-zone",
-    async () => (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
-  )) as string
+  const retryIdentity = event.payload.retry?.identity
+  let timezone: string
+  try {
+    timezone = (await step.do(
+      "meal-planning-time-zone",
+      async () => (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
+    )) as string
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
+    if (!retryIdentity) throw error
+    await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
+    return
+  }
 
   const admission = await prepareMealGeneration(env, step, event, store, timezone)
   if (!admission) return
   const { profile, week, cutoff } = admission
   const generationId = event.instanceId
-  const retryIdentity = event.payload.retry?.identity
   let generationFinished = false
   try {
     if (retryIdentity) {
@@ -590,6 +598,21 @@ export async function runAgentCenteredMealPlanningWorkflow(
   }
 }
 
+/** Settles an owned meal Retry and sends the existing recovery guidance. */
+async function settleMealRetryRejection(
+  env: Env,
+  step: WorkflowStep,
+  store: MealPlanningStore,
+  identity: NonNullable<MealPlanningWorkflowParams["retry"]>["identity"],
+  chatId: string,
+  rejection: MealRetryOutcome,
+): Promise<void> {
+  if (rejection === "stale" || rejection === "used") return
+  const outcome = await stepDo(step, "meal-retry-settle-rejection", () => store.rejectMealRetry(identity, rejection))
+  if (outcome !== "stale" && outcome !== "used")
+    await notify(env, step, chatId, mealRetryNotice(outcome), "meal-retry-notify-rejection")
+}
+
 /** Applies admission and current household validation before any provider calls. */
 async function prepareMealGeneration(
   env: Env,
@@ -665,10 +688,7 @@ async function prepareMealGeneration(
       failureCategory: "transport",
     })
   }
-  if (rejection === "stale" || rejection === "used") return null
-  const outcome = await stepDo(step, "meal-retry-settle-rejection", () => store.rejectMealRetry(identity, rejection))
-  if (outcome !== "stale" && outcome !== "used")
-    await notify(env, step, chatId, mealRetryNotice(outcome), "meal-retry-notify-rejection")
+  await settleMealRetryRejection(env, step, store, identity, chatId, rejection)
   return null
 }
 

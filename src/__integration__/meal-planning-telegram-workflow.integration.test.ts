@@ -762,6 +762,54 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it("settles a retry when the checkpointed timezone profile read fails", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    mockGenerate.mockClear()
+
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") throw new Error("APP_DB unavailable after durable retries")
+      return fn()
+    })
+    await startedWorkflowRun(wf, env, step).run
+
+    expect(step.do.mock.calls.map(([name]) => name)).toEqual([
+      "meal-planning-time-zone",
+      "meal-retry-settle-rejection",
+      "meal-retry-notify-rejection",
+    ])
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("start-failed")
+    await waitForMessageText(network, "I couldn't start the retry. Run /mealplan")
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("rethrows workflow interruptions from the checkpointed timezone profile read", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") throw new Error("Aborting engine: User called pause")
+      return fn()
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("Aborting engine: User called pause")
+    expect(step.do.mock.calls.map(([name]) => name)).toEqual(["meal-planning-time-zone"])
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("pending")
+  })
+
   it("settles an admitted retry and releases its lease when every admission checkpoint is lost", async () => {
     const { env, db, network } = runtimeEnv({})
     const wf = mealWorkflowBinding()

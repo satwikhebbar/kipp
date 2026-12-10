@@ -55,10 +55,16 @@ async function fixture(overrides: Partial<BufferCreateCommand> = {}, reviewMs = 
   let accountId = "account"
   let connectionId = "connection"
   let usable = true
+  let profileAvailable = true
   const env = {
     TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_ALLOWED_USER_ID: "42",
-    APP_DB: createTestAppDb({ channelId: "channel" }),
+    APP_DB: createTestAppDb({
+      channelId: "channel",
+      afterProfileRead: () => {
+        if (!profileAvailable) throw new Error("APP_DB unavailable")
+      },
+    }),
     TOKEN_VAULT: {
       idFromName: (id: string) => id,
       get: () => ({
@@ -168,6 +174,9 @@ async function fixture(overrides: Partial<BufferCreateCommand> = {}, reviewMs = 
     },
     restore: () => {
       usable = true
+    },
+    makeProfileUnavailable: () => {
+      profileAvailable = false
     },
   }
 }
@@ -328,6 +337,21 @@ it("persists no-create attempt evidence and permits an explicit same-account rep
   expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted" })
   expect(h.writes()).toBe(1)
   expect(h.db.prepare("SELECT COUNT(*) AS count FROM attempts").get()).toMatchObject({ count: 2 })
+})
+
+it("replays an accepted Retry from durable evidence when the profile database is unavailable", async () => {
+  const h = await fixture()
+  h.revoke()
+  const rejected = (await (await h.call("submit")).json()) as { attemptId: string }
+  h.restore()
+  const extra = { expectedAttemptId: rejected.attemptId, authorization: retryEvent(h) }
+  expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted", postId: "post" })
+  expect(h.writes()).toBe(1)
+
+  h.evict()
+  h.makeProfileUnavailable()
+  expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted", postId: "post" })
+  expect(h.writes()).toBe(1)
 })
 
 it("rejects stale, wrong-owner and changed-account Retry, and bounds attempts to three", async () => {

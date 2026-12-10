@@ -348,6 +348,50 @@ describe("agent-centered CalendarWorkflow", () => {
     expect(mockUpdateManagedEvent).toHaveBeenCalledTimes(1)
   })
 
+  it("rejects an unexpired legacy Calendar edit context without a timezone", async () => {
+    const env = environment()
+    const telegram = telegramMock()
+    const sessionId = "legacy-edit-without-timezone"
+    const resourceId = "calendar:legacy"
+    const context = {
+      baseline: ONE_OFF,
+      messages: [],
+      original: workflowEvent().payload,
+      resourceId,
+      // Contexts written before timezone was checkpointed have no timeZone.
+    }
+    const interactionRouter = env.INTERACTION_ROUTER
+    if (!interactionRouter) throw new Error("Missing interaction router")
+    const router = interactionRouter.get(interactionRouter.idFromName("telegram-chat:123"))
+    await router.fetch("https://interaction-router/edit-context", {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId,
+        resourceId,
+        userId: "42",
+        expiresAt: Date.now() + 60_000,
+        context,
+      }),
+    })
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+    const event = {
+      ...workflowEvent(),
+      payload: {
+        ...workflowEvent().payload,
+        edit: { sessionId, userId: "42", text: "Move it" },
+      },
+    }
+    const step = createStep()
+
+    await workflow.run(event as never, step as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(step.do.mock.calls.map(([name]) => name)).not.toContain("calendar-edit-claim")
+    expect(telegram).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(telegram.mock.calls)).toContain("This calendar edit window has ended")
+  })
+
   it.each([
     ["one-off", ONE_OFF, false],
     ["recurring", RECURRING, false],
