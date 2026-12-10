@@ -47,7 +47,7 @@ Give the single deployment user a stable profile associating the configured Tele
 
 ## Implementation Iterations and Review Budget
 
-The proposed schedule and budget remain subject to review of this revised plan.
+The schedule and budget below are those approved in reviewer verdict issue-104-plan-verdict-10.
 
 Iteration count: 1. Review budget: 6 changes_requested retries total, comprising three for the implementation iteration and three reserved for PR feedback.
 
