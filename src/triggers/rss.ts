@@ -1,6 +1,7 @@
 import { createIdeaIngest } from "../core/idea-ingest"
 import type { Env } from "../core/types"
-import { createNotionClient } from "../integrations/notion"
+import { requireUserProfile } from "../core/user-profile"
+import { createProfileNotionClient } from "../integrations/notion"
 import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integrations/telegram"
 import { createIdeaManager } from "../linkedin/ideas/manager"
 import { createToolProvider } from "../providers"
@@ -70,9 +71,12 @@ export function itemIdentity(item: Pick<RssItem, "guid" | "link">): string {
 
 /** Checks the RSS feed for one unseen article and saves its raw, source-grounded idea candidates. */
 export async function handleRssCron(env: Env): Promise<{ started: boolean; ideaId?: string }> {
-  const manager = createIdeaManager(createNotionClient(env))
+  const profile = await requireUserProfile(env)
+  const rssUrl = profile.sources.substack?.rssUrl
+  if (!rssUrl) throw new Error("Kipp profile is missing the Substack RSS URL. Ask the operator to configure it.")
+  const manager = createIdeaManager(await createProfileNotionClient(env))
   const ingest = createIdeaIngest(env)
-  const items = await fetchRssItems(env.SUBSTACK_RSS_URL)
+  const items = await fetchRssItems(rssUrl)
   if (items.length === 0) return { started: false }
 
   const knownLinks = new Set(

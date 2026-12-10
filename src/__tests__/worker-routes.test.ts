@@ -6,7 +6,7 @@ import { MEAL_COMPLETION_CRON } from "../meal-planning/completion-cron"
 import { createMealPlanningStore, SEED_PROFILE, SEED_SCHEDULE } from "../meal-planning/store"
 import type { MealDefinition, MealPlanEvaluation } from "../meal-planning/types"
 import { handleAuthCallback, handleAuthStart } from "../triggers/linkedin-auth"
-import { createClockedD1TestDb } from "./d1-test-db"
+import { createClockedD1TestDb, createTestAppDb } from "./d1-test-db"
 
 vi.mock("../linkedin/workflow", () => ({ PipelineWorkflow: class {} }))
 vi.mock("../calendar/workflow", () => ({ CalendarWorkflow: class {} }))
@@ -500,12 +500,12 @@ describe("Worker fetch — production-mode routes", () => {
 describe("scheduled() cron failure notification", () => {
   function cronEnv(overrides?: Record<string, unknown>): Env {
     return {
-      SUBSTACK_RSS_URL: "https://test.substack.com/feed",
+      APP_DB: createTestAppDb({ rssUrl: "https://test.substack.com/feed" }),
       GITHUB_PAT: "pat",
       DATA_REPO_OWNER: "o",
       DATA_REPO_NAME: "r",
       TELEGRAM_ALLOWED_USER_ID: "42",
-      TELEGRAM_BOT_TOKEN: "bot:token",
+      TELEGRAM_BOT_TOKEN: "123:token",
       ...overrides,
     } as unknown as Env
   }

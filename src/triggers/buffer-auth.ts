@@ -1,5 +1,6 @@
 import { createTokenVault } from "../core/token-vault-client"
 import type { Env } from "../core/types"
+import { getUserProfile } from "../core/user-profile"
 import { discoverBuffer, validateSubstackChannel } from "../integrations/buffer/client"
 import { BUFFER_AUTH_URL, BUFFER_SCOPES, bufferRedirectUri, exchangeBufferToken } from "../integrations/buffer/oauth"
 import { HTTP_STATUS } from "../runtime/http"
@@ -83,15 +84,17 @@ export async function handleBufferAuthCallback(request: Request, env: Env): Prom
         "Buffer authorization could not be saved. Start Connect Buffer again.",
         HTTP_STATUS.INTERNAL_SERVER_ERROR,
       )
-    const validation = validateSubstackChannel(discovery, env.BUFFER_SUBSTACK_CHANNEL_ID)
-    const channels = !env.BUFFER_SUBSTACK_CHANNEL_ID
+    const profile = await getUserProfile(env).catch(() => null)
+    const configuredChannel = profile?.destinations.buffer?.substackChannelId
+    const validation = validateSubstackChannel(discovery, configuredChannel)
+    const channels = !configuredChannel
       ? discovery.channels
           .filter((channel) => channel.service === "substack")
           .map((channel) => `${channel.name}: ${channel.id}`)
           .join("\n")
       : ""
     return reply(
-      `Buffer connected.\n${validation.message}${channels ? `\n\nSubstack channels (name: ID):\n${channels}` : ""}`,
+      `Buffer connected.\n${validation.message}${channels ? `\n\nAdd the intended channel to the protected Kipp profile first. Substack channels (name: ID):\n${channels}` : ""}`,
       SUCCESS_STATUS,
     )
   } catch {

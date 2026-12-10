@@ -64,7 +64,10 @@ export default { async fetch(request, env) {
     if(input.nearExpiry || input.grantOnly) return Response.json({ok:true});
     const access = await vault.acquireBufferAccess();
     const command = {destination:{accountId:"account",connectionId:access.connectionId,organizationId:"org",channelId:"channel",service:"substack"},text:"Small releases give feedback a clear target.",attachmentUrl:"https://example.com/article",timing:{kind:"queue"}};
-    return Response.json({publicationId:"recovery:v1",workflowId:"recovery",candidateVersion:1,fingerprint:await fingerprintCommand(command),command,deadlineMs:Date.now()+3600000,approval:{userId:"42",chatId:"100",deliveryId:"approval",interactionId:"approve",approvedAtMs:Date.now()}});
+    await env.APP_DB.exec("CREATE TABLE IF NOT EXISTS user_profile (singleton_key TEXT PRIMARY KEY, user_id TEXT NOT NULL, telegram_bot_id TEXT NOT NULL, telegram_user_id TEXT NOT NULL, destinations_json TEXT NOT NULL, timezone TEXT, sources_json TEXT NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+    await env.APP_DB.prepare("INSERT OR IGNORE INTO user_profile VALUES ('primary','profile-recovery','123','42',?, 'Asia/Kolkata', ?, 1, ?, ?)")
+      .bind(JSON.stringify({version:1,buffer:{substackChannelId:'channel'}}),JSON.stringify({version:1}),Date.now(),Date.now()).run();
+    return Response.json({publicationId:"recovery:v1",workflowId:"recovery",candidateVersion:1,fingerprint:await fingerprintCommand(command),command,profileIdentity:{profileId:"profile-recovery",telegramBotId:"123",ownerTelegramId:"42"},deadlineMs:Date.now()+3600000,approval:{userId:"42",chatId:"100",deliveryId:"approval",interactionId:"approve",approvedAtMs:Date.now()}});
   }
   const namespace = url.pathname.startsWith("/vault") ? env.TOKEN_VAULT : url.pathname.startsWith("/router") ? env.INTERACTION_ROUTER : env.BUFFER_PUBLICATIONS;
   const name = namespace === env.TOKEN_VAULT ? "linkedin-token-vault" : namespace === env.INTERACTION_ROUTER ? "telegram-chat:100" : "recovery:v1";
@@ -100,12 +103,15 @@ export async function createNotesRecovery() {
     compatibilityDate: "2026-07-08",
     log: new Log(LogLevel.NONE),
     durableObjectsPersist: join(directory, "objects"),
+    d1Persist: join(directory, "d1"),
+    d1Databases: { APP_DB: "kipp-app" },
     bindings: {
-      BUFFER_SUBSTACK_CHANNEL_ID: "channel",
       BUFFER_CLIENT_ID: "synthetic-client",
       BUFFER_CLIENT_SECRET: "synthetic-secret",
       TOKEN_ENCRYPTION_KEY_IDS: "test",
       TOKEN_ENCRYPTION_KEY_test: Buffer.alloc(32, 7).toString("base64url"),
+      TELEGRAM_BOT_TOKEN: "123:test",
+      TELEGRAM_ALLOWED_USER_ID: "42",
     },
     durableObjects: {
       BUFFER_PUBLICATIONS: { className: "PublicationProbe", useSQLite: true },

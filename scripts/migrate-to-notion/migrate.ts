@@ -11,7 +11,7 @@ export interface MigrationConfig {
   DATA_REPO_OWNER: string
   DATA_REPO_NAME: string
   NOTION_API_KEY: string
-  NOTION_IDEAS_DATA_SOURCE_ID: string
+  ideasDataSourceId: string
 }
 
 export interface MigrationReport {
@@ -67,7 +67,7 @@ export async function runMigration(config: MigrationConfig): Promise<MigrationRe
   const github = createGitHubClient(config)
   const notion = createNotionClient({
     NOTION_API_KEY: config.NOTION_API_KEY,
-    NOTION_IDEAS_DATA_SOURCE_ID: config.NOTION_IDEAS_DATA_SOURCE_ID,
+    ideasDataSourceId: config.ideasDataSourceId,
     NOTION_FREE_TIER: "false",
   })
   const manager = createIdeaManager(notion)
@@ -94,7 +94,7 @@ function envConfig(env: NodeJS.ProcessEnv): MigrationConfig {
     "DATA_REPO_OWNER",
     "DATA_REPO_NAME",
     "NOTION_API_KEY",
-    "NOTION_IDEAS_DATA_SOURCE_ID",
+    "NOTION_IMPORT_DATA_SOURCE_ID",
   ] as const
   for (const key of required) {
     if (!env[key]) throw new Error(`Missing required environment variable: ${key}`)
@@ -104,7 +104,7 @@ function envConfig(env: NodeJS.ProcessEnv): MigrationConfig {
     DATA_REPO_OWNER: env.DATA_REPO_OWNER as string,
     DATA_REPO_NAME: env.DATA_REPO_NAME as string,
     NOTION_API_KEY: env.NOTION_API_KEY as string,
-    NOTION_IDEAS_DATA_SOURCE_ID: env.NOTION_IDEAS_DATA_SOURCE_ID as string,
+    ideasDataSourceId: env.NOTION_IMPORT_DATA_SOURCE_ID as string,
   }
 }
 

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { URL as NodeURL } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vitest"
+import { createTestAppDb } from "../__tests__/d1-test-db"
 import { workflowTimeoutError } from "../__tests__/fixtures/workflow-timeout"
 import type { Env } from "../core/types"
 import type { ToolConversationMessage } from "../providers"
@@ -241,13 +242,13 @@ function callback(token: string, updateId = 10): Request {
 
 function env(overrides?: Partial<Env>): Env {
   return {
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
     TELEGRAM_ALLOWED_USER_ID: "42",
     LLM_API_KEY: "key",
     LLM_PROVIDER: "deepseek",
     LLM_MAX_RETRIES: "0",
-    TIMEZONE: "Asia/Kolkata",
+    APP_DB: createTestAppDb(),
     INTERACTION_ROUTER: createFakeInteractionRouter().namespace,
     PIPELINE_WORKFLOW: {} as never,
     ...overrides,
@@ -1729,8 +1730,7 @@ describe("Cloudflare Workflows runtime contracts", () => {
       compatibilityDate: "2026-07-08",
       bindings: {
         TELEGRAM_ALLOWED_USER_ID: "42",
-        TELEGRAM_BOT_TOKEN: "test",
-        TIMEZONE: "Asia/Kolkata",
+        TELEGRAM_BOT_TOKEN: "123:test",
         LOG_LEVEL: "error",
         GOOGLE_CALENDAR_CLIENT_ID: "test-client",
         GOOGLE_CALENDAR_CLIENT_SECRET: "test-secret",
@@ -1746,6 +1746,8 @@ describe("Cloudflare Workflows runtime contracts", () => {
       },
       workflowsPersist: join(persistence, "workflows"),
       durableObjectsPersist: join(persistence, "router"),
+      d1Databases: { APP_DB: "kipp-app" },
+      d1Persist: join(persistence, "d1"),
       outboundService: async (request: Request) => {
         const url = new URL(request.url)
         if (url.hostname === "oauth2.googleapis.com") {
@@ -1803,6 +1805,25 @@ describe("Cloudflare Workflows runtime contracts", () => {
       },
     }
     let runtime = new Miniflare(options)
+    async function seedApplicationProfile() {
+      const db = await (runtime as unknown as { getD1Database(name: string): Promise<D1Database> }).getD1Database(
+        "APP_DB",
+      )
+      await db
+        .prepare(
+          (await readFile("app-migrations/0001_user_profile.sql", "utf8"))
+            .replace(/--[^\n]*/g, " ")
+            .replace(/\n/g, " "),
+        )
+        .run()
+      await db
+        .prepare(
+          "INSERT OR IGNORE INTO user_profile VALUES ('primary','profile-calendar','123','42',?, 'Asia/Kolkata', ?, 1, ?, ?)",
+        )
+        .bind(JSON.stringify({ version: 1 }), JSON.stringify({ version: 1 }), Date.now(), Date.now())
+        .run()
+    }
+    await seedApplicationProfile()
     /** Polls observable runtime state with a bounded deadline. */
     async function waitFor(check: () => Promise<boolean>): Promise<void> {
       const deadline = Date.now() + 10_000
@@ -1827,6 +1848,7 @@ describe("Cloudflare Workflows runtime contracts", () => {
         await waitFor(async () => (await status("generation")) === "paused")
         await runtime.dispose()
         runtime = new Miniflare(options)
+        await seedApplicationProfile()
         expect(await status("generation")).toBe("paused")
         await runtime.dispatchFetch("http://probe/resume?id=generation")
         await waitFor(async () => entries.filter((entry) => entry === "generation").length === 2)
@@ -1851,6 +1873,7 @@ describe("Cloudflare Workflows runtime contracts", () => {
       // OAuth generation resumes beyond the original authorization/plan deadline.
       options.bindings.PROBE_CLOCK_OFFSET = oauth ? String(16 * 60_000) : "0"
       runtime = new Miniflare(options)
+      await seedApplicationProfile()
       expect(await status(id)).toBe("paused")
       if (!generationOnly) {
         const claim = await runtime.dispatchFetch("http://probe/router/edit/claim", {
@@ -1986,7 +2009,18 @@ describe("Cloudflare Workflows runtime contracts", () => {
       compatibilityDate: "2026-07-08",
       workflows: { CALENDAR_WORKFLOW: { name: "edit-probe", className: "EditProbe" } },
       durableObjects: { ROUTER: { className: "ProbeRouter", useSQLite: true } },
+      d1Databases: { APP_DB: "kipp-calendar-edit" },
     })
+    const appDb = await (runtime as unknown as { getD1Database(name: string): Promise<D1Database> }).getD1Database(
+      "APP_DB",
+    )
+    await appDb.prepare((await readFile("app-migrations/0001_user_profile.sql", "utf8")).replace(/\n/g, " ")).run()
+    await appDb
+      .prepare(
+        "INSERT INTO user_profile VALUES ('primary','profile-calendar','123','42',?, 'Asia/Kolkata', ?, 1, ?, ?)",
+      )
+      .bind(JSON.stringify({ version: 1 }), JSON.stringify({ version: 1 }), Date.now(), Date.now())
+      .run()
     /** Waits for the actual runtime to settle into the requested workflow state. */
     async function waitForStatus(id: string, expected: string): Promise<void> {
       const deadline = Date.now() + 10_000

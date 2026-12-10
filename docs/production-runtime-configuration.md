@@ -34,7 +34,7 @@ does not accidentally remove it.
    unsafe production TOML changes, and performs a Wrangler dry-run.
 
 `pnpm run deploy` runs `deploy:check`, applies only pending D1 migrations to
-`MEAL_PLANNING_DB` with `--remote`, then uploads the Worker. A migration failure
+`MEAL_PLANNING_DB` and `APP_DB` with `--remote`, then uploads the Worker. A migration failure
 stops the upload. `deploy:check` is read-only for the production database. Never
 put a secret in the production TOML, repository, test fixtures, or logs.
 
@@ -46,7 +46,9 @@ The structural manifest already declares `NOTES_WORKFLOW` (`NotesWorkflow`) and
 Do not remove the publication objects or their evidence to retry a submission.
 
 Buffer setup needs `BUFFER_CLIENT_ID`, `BUFFER_CLIENT_SECRET` and
-`BUFFER_REDIRECT_ORIGIN`; posting also needs `BUFFER_SUBSTACK_CHANNEL_ID`.
+`BUFFER_REDIRECT_ORIGIN`; the selected channel is stored in the protected Kipp
+profile. `APP_DB` is a separate shared application database; provision it and
+set its ID in the production manifest before an authorized rollout.
 Notes uses the existing `OPENROUTER_API_KEY` and token-encryption configuration.
 `PROMPT_NOTES_PATH` is optional; the fallback prompt still needs editorial review.
 These optional feature variables remain registered even when Buffer is unused.

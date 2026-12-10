@@ -1,8 +1,9 @@
 import { vi } from "vitest"
+import { createD1TestDbFromDirectory } from "../__tests__/d1-test-db"
 import { sqliteInteractionRouter } from "../__tests__/fixtures/interaction-router"
 import { claimInstanceId } from "../core/idea-ingest"
 import type { Env, WorkflowInteractionKind } from "../core/types"
-import { createNotionClient } from "../integrations/notion"
+import { createProfileNotionClient } from "../integrations/notion"
 import { createIdeaManager, type IdeaInput } from "../linkedin/ideas/manager"
 
 export interface FakeNotionPage {
@@ -301,32 +302,71 @@ export function createFakeNetwork(config?: FakeNetworkConfig): FakeNetwork {
 }
 
 /** Builds a base Env with fake bindings; overrides may supply per-test values. */
-export function createBaseEnv(overrides?: Partial<Env>): Env {
+export function createBaseEnv(overrides?: Partial<Env> & Record<string, unknown>): Env {
+  const source = (overrides ?? {}) as Record<string, unknown>
+  const profileDb = createD1TestDbFromDirectory("app-migrations")
   const env = {
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
-    TELEGRAM_ALLOWED_USER_ID: "",
+    TELEGRAM_ALLOWED_USER_ID: "42",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "deepseek",
     POSTING_CADENCE_DAYS: "7",
-    SUBSTACK_RSS_URL: "",
     WAIT_FOR_FEEDBACK_HOURS: "168",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     TOKEN_VAULT: {} as never,
+    APP_DB: profileDb.d1,
     INTERACTION_ROUTER: createFakeInteractionRouter().namespace,
     PIPELINE_WORKFLOW: {} as never,
     ...overrides,
   } as never as Env
+  profileDb.db
+    .prepare(`INSERT INTO user_profile (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
+    VALUES ('primary', ?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+    .run(
+      "profile-test",
+      env.TELEGRAM_BOT_TOKEN.split(":", 1)[0],
+      env.TELEGRAM_ALLOWED_USER_ID || "42",
+      JSON.stringify({
+        version: 1,
+        linkedin: {
+          authorUrn:
+            typeof source.profileAuthorUrn === "string"
+              ? source.profileAuthorUrn || "urn:li:person:synthetic"
+              : "urn:li:person:synthetic",
+        },
+        buffer: {
+          substackChannelId:
+            typeof source.profileBufferChannelId === "string"
+              ? source.profileBufferChannelId || "buffer-channel"
+              : "buffer-channel",
+        },
+      }),
+      typeof source.profileTimezone === "string" ? source.profileTimezone : "Asia/Kolkata",
+      JSON.stringify({
+        version: 1,
+        substack: {
+          rssUrl:
+            typeof source.profileRssUrl === "string"
+              ? source.profileRssUrl || "https://test.substack.com/feed"
+              : "https://test.substack.com/feed",
+        },
+        notion: {
+          ideasDataSourceId:
+            typeof source.profileNotionDataSourceId === "string" ? source.profileNotionDataSourceId : "ds-1",
+        },
+      }),
+      Date.now(),
+      Date.now(),
+    )
   env.IDEA_INGEST = createFakeIdeaIngest(env)
   return env
 }
@@ -401,7 +441,7 @@ export function createFakeWorkflowBinding() {
  */
 export function createFakeIdeaIngest(env: Env): DurableObjectNamespace {
   const storage = new Map<string, unknown>()
-  const manager = () => createIdeaManager(createNotionClient(env))
+  const manager = async () => createIdeaManager(await createProfileNotionClient(env))
   const namespace = {
     idFromName: (name: string) => name as never,
     get: (_id: { toString: () => string }) => ({
@@ -422,7 +462,7 @@ export function createFakeIdeaIngest(env: Env): DurableObjectNamespace {
             pageId = record.pageId
             ideaId = record.ideaId
           } else {
-            const created = await manager().createIdea({ ...idea, idempotencyKey: key })
+            const created = await (await manager()).createIdea({ ...idea, idempotencyKey: key })
             pageId = created.pageId
             ideaId = created.id
             storage.set(`ingest:${key}`, { pageId, ideaId })
@@ -430,9 +470,23 @@ export function createFakeIdeaIngest(env: Env): DurableObjectNamespace {
           let workflowInstanceId: string | undefined
           let alreadyStarted: boolean | undefined
           if (startWorkflow) {
+            const profileId = await env.APP_DB?.prepare(
+              "SELECT user_id FROM user_profile WHERE singleton_key='primary'",
+            )
+              .bind()
+              .first<{ user_id: string }>()
             const started = await namespace.get({ toString: () => `claim:${pageId}` }).fetch("http://ingest/start", {
               method: "POST",
-              body: JSON.stringify({ pageId, ideaId, source: idea.source }),
+              body: JSON.stringify({
+                pageId,
+                ideaId,
+                source: idea.source,
+                identity: {
+                  profileId: profileId?.user_id,
+                  telegramBotId: env.TELEGRAM_BOT_TOKEN.split(":", 1)[0],
+                  ownerTelegramId: env.TELEGRAM_ALLOWED_USER_ID,
+                },
+              }),
             })
             const result = (await started.json()) as { workflowInstanceId: string; alreadyStarted: boolean }
             workflowInstanceId = result.workflowInstanceId
@@ -442,13 +496,18 @@ export function createFakeIdeaIngest(env: Env): DurableObjectNamespace {
         }
 
         if (path === "/start") {
-          const { pageId, ideaId, source } = body as { pageId: string; ideaId: string; source: string }
+          const { pageId, ideaId, source, identity } = body as {
+            pageId: string
+            ideaId: string
+            source: string
+            identity: Record<string, string>
+          }
           const instanceId = await claimInstanceId(pageId)
           const claimKey = `claim:${pageId}`
           const record = storage.get(claimKey) as { status: string; instanceId?: string } | undefined
           if (!record || record.status === "unstarted") {
             const created = await env.PIPELINE_WORKFLOW.createBatch([
-              { id: instanceId, params: { pageId, ideaId, source } },
+              { id: instanceId, params: { pageId, ideaId, source, identity } },
             ])
             storage.set(claimKey, { status: "started", instanceId })
             return Response.json({ workflowInstanceId: instanceId, alreadyStarted: created.length === 0 })

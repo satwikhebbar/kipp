@@ -1,6 +1,7 @@
 import { createIdeaIngest } from "../core/idea-ingest"
 import type { Env } from "../core/types"
-import { createNotionClient } from "../integrations/notion"
+import { requireUserProfile } from "../core/user-profile"
+import { createProfileNotionClient } from "../integrations/notion"
 import { createIdeaManager } from "../linkedin/ideas/manager"
 
 const MS_PER_DAY = 86_400_000
@@ -12,7 +13,8 @@ export async function handleCadenceCron(env: Env): Promise<{
   ideaId?: string
   workflowInstanceId?: string
 }> {
-  const manager = createIdeaManager(createNotionClient(env))
+  const profile = await requireUserProfile(env)
+  const manager = createIdeaManager(await createProfileNotionClient(env))
   const ingest = createIdeaIngest(env)
 
   const awaiting = await manager.getIdeasByStatuses(["awaiting-feedback", "awaiting-feedback-expired"])
@@ -28,6 +30,16 @@ export async function handleCadenceCron(env: Env): Promise<{
   const idea = (await manager.getIdeasByStatuses(["raw"])).find((candidate) => candidate.source !== "substack")
   if (!idea) return { started: false }
 
-  const result = await ingest.start({ pageId: idea.pageId, ideaId: idea.id, source: idea.source })
+  const result = await ingest.start({
+    pageId: idea.pageId,
+    ideaId: idea.id,
+    source: idea.source,
+    identity: profileIdentity(profile),
+  })
   return { started: true, ideaId: idea.id, workflowInstanceId: result.workflowInstanceId }
+}
+
+/** Converts the verified deployment profile to the identity bound to scheduled runs. */
+function profileIdentity(profile: Awaited<ReturnType<typeof requireUserProfile>>) {
+  return { profileId: profile.id, telegramBotId: profile.telegramBotId, ownerTelegramId: profile.telegramUserId }
 }

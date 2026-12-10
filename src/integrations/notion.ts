@@ -1,4 +1,5 @@
-import type { Idea, IdeaStatus, IdeaSummary, Source } from "../core/types"
+import type { Env, Idea, IdeaStatus, IdeaSummary, Source } from "../core/types"
+import { requireUserProfile } from "../core/user-profile"
 import { isTransientHttpStatus } from "../runtime/http"
 
 const NOTION_API = "https://api.notion.com"
@@ -68,11 +69,11 @@ export interface NotionClient {
 /** Creates a Notion API client for the Ideas data source. */
 export function createNotionClient(env: {
   NOTION_API_KEY: string
-  NOTION_IDEAS_DATA_SOURCE_ID: string
+  ideasDataSourceId: string
   NOTION_FREE_TIER?: string
 }): NotionClient {
   const throttled = createRateLimiter(env.NOTION_FREE_TIER !== "false")
-  const dataSourceId = env.NOTION_IDEAS_DATA_SOURCE_ID
+  const dataSourceId = env.ideasDataSourceId
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.NOTION_API_KEY}`,
@@ -188,6 +189,15 @@ export function createNotionClient(env: {
   }
 
   return { getPage, createPage, patchPageProperties, getPageMarkdown, patchPageMarkdown, queryPages }
+}
+
+/** Resolves the Ideas data source from the verified deployment profile. */
+export async function createProfileNotionClient(env: Env): Promise<NotionClient> {
+  const profile = await requireUserProfile(env)
+  const dataSourceId = profile.sources.notion?.ideasDataSourceId
+  if (!dataSourceId)
+    throw new Error("Kipp profile is missing the Notion Ideas data source. Ask the operator to configure it.")
+  return createNotionClient({ ...env, ideasDataSourceId: dataSourceId })
 }
 
 interface NotionMarkdown {

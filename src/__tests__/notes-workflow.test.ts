@@ -3,6 +3,7 @@ import { createInteractionRouter } from "../core/interaction-router-client"
 import type { Env } from "../core/types"
 import { createTelegramClient } from "../integrations/telegram"
 import { handleTelegramWebhook } from "../triggers/telegram-webhook"
+import { createTestAppDb } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 
 afterEach(() => vi.unstubAllGlobals())
@@ -16,9 +17,10 @@ function envFixture() {
   const sendEvent = vi.fn(async (_event: unknown) => {})
   const fixture = sqliteInteractionRouter()
   const env = {
-    TELEGRAM_BOT_TOKEN: "test",
+    TELEGRAM_BOT_TOKEN: "123:test",
     TELEGRAM_WEBHOOK_SECRET: "test",
     TELEGRAM_ALLOWED_USER_ID: "42",
+    APP_DB: createTestAppDb(),
     BUFFER_PUBLICATIONS: {},
     INTERACTION_ROUTER: fixture.namespace,
     NOTES_WORKFLOW: {

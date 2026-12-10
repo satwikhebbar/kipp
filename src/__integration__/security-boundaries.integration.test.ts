@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { createTestAppDb } from "../__tests__/d1-test-db"
 import type { Env } from "../core/types"
 import { PipelineWorkflow } from "../linkedin/workflow"
 import { handleTelegramWebhook } from "../triggers/telegram-webhook"
@@ -17,21 +18,18 @@ function baseEnv(overrides?: Partial<Env>): Env {
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
     TELEGRAM_ALLOWED_USER_ID: "",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "deepseek",
-    SUBSTACK_RSS_URL: "",
     POSTING_CADENCE_DAYS: "7",
     WAIT_FOR_FEEDBACK_HOURS: "168",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
     DEPLOYMENT_ENV: "development",
@@ -39,6 +37,7 @@ function baseEnv(overrides?: Partial<Env>): Env {
       idFromName: () => ({}) as never,
       get: () => ({ fetch: () => Promise.resolve(new Response(JSON.stringify({ tokens: null }), { status: 200 })) }),
     } as never,
+    APP_DB: createTestAppDb({ authorUrn: "urn:li:person:123" }),
     INTERACTION_ROUTER: createFakeInteractionRouter().namespace,
     PIPELINE_WORKFLOW: {} as never,
     ...overrides,
@@ -202,20 +201,24 @@ describe("security-boundaries", () => {
       }),
     )
 
-    waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__" } })
+    waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__", userId: 42 } })
 
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
       env: {
-        ...baseEnv(),
+        ...baseEnv({ TELEGRAM_ALLOWED_USER_ID: "42" }),
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
       },
     })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(
       {
-        payload: { pageId: "page_1", ideaId: "1", source: "manual" },
+        payload: {
+          pageId: "page_1",
+          ideaId: "1",
+          source: "manual",
+          identity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
+        },
         instanceId: "wf-1",
         timestamp: new Date(),
         workflowName: "",

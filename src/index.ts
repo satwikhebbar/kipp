@@ -17,6 +17,7 @@ import { hasSetupAccess } from "./triggers/oauth"
 import { handleRssCron, RssFetchError } from "./triggers/rss"
 import { handleTelegramWebhook } from "./triggers/telegram-webhook"
 import { handleTokenCheckCron } from "./triggers/token-check"
+import { handleUserProfile } from "./triggers/user-profile"
 
 export { IdeaIngestDO } from "./core/idea-ingest"
 export { InteractionRouterDO } from "./core/interaction-router"
@@ -67,6 +68,8 @@ app.post("/admin/rewrap", async (c) => {
     return c.json({ success: false }, HTTP_STATUS.INTERNAL_SERVER_ERROR)
   }
 })
+
+app.on(["GET", "POST", "PUT"], "/admin/profile", async (c) => handleUserProfile(c.req.raw, c.env))
 
 app.post("/webhook/telegram", async (c) => handleTelegramWebhook(c.req.raw, c.env))
 

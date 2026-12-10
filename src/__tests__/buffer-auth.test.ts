@@ -71,7 +71,7 @@ it("exchanges once with verifier, saves verified identity, lists manual channel 
   const text = await response.text()
   expect(response.status).toBe(200)
   expect(text).toContain("Author: substack-one")
-  expect(text).toContain("BUFFER_SUBSTACK_CHANNEL_ID")
+  expect(text).toContain("protected Kipp profile")
   expect(text).not.toContain("access-new")
   expect(text).not.toContain("refresh-new")
   expect(fetch.mock.calls[0][1].body.get("code_verifier")).toBeTruthy()

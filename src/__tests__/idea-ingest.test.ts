@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { claimInstanceId, IdeaIngestDO, WORKFLOW_REPAIR_COOLDOWN_MS } from "../core/idea-ingest"
+import { createTestAppDb } from "./d1-test-db"
 
 const NOTION_DS = "ds-1"
 
@@ -97,6 +98,7 @@ function makeHarness() {
   const storage = new Map<string, Map<string, unknown>>()
   const workflows = new Map<string, FakeWorkflowInstance>()
   const notion = fakeNotionPages()
+  const appDb = createTestAppDb()
 
   const doStorage = (name: string) => {
     let store = storage.get(name)
@@ -119,7 +121,9 @@ function makeHarness() {
     }
     const env = {
       NOTION_API_KEY: "secret",
-      NOTION_IDEAS_DATA_SOURCE_ID: NOTION_DS,
+      TELEGRAM_BOT_TOKEN: "123:token",
+      TELEGRAM_ALLOWED_USER_ID: "42",
+      APP_DB: appDb,
       NOTION_FREE_TIER: "false",
       IDEA_INGEST: {
         idFromName: (n: string) => ({ name: n }),
@@ -165,7 +169,12 @@ function makeHarness() {
   function start(pageId: string, ideaId: string) {
     return doFetch(`claim:${pageId}`, "http://ingest/start", {
       method: "POST",
-      body: JSON.stringify({ pageId, ideaId, source: "telegram" }),
+      body: JSON.stringify({
+        pageId,
+        ideaId,
+        source: "telegram",
+        identity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
+      }),
     })
   }
 

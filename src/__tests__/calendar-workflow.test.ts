@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vites
 import { promptForActions } from "../core/action-prompt"
 import { type Env, INTERACTION_KIND } from "../core/types"
 import type { ToolConversationMessage } from "../providers"
+import { createTestAppDb } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 import { workflowTimeoutError } from "./fixtures/workflow-timeout"
 
@@ -159,15 +160,15 @@ let testRouter = sqliteInteractionRouter()
 
 function environment(): Env {
   return {
-    TELEGRAM_BOT_TOKEN: "bot-token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "deepseek",
     LLM_MAX_RETRIES: "0",
-    TIMEZONE: "Asia/Kolkata",
     GOOGLE_CALENDAR_REDIRECT_ORIGIN: "https://dev.kipp.example/",
     TELEGRAM_ALLOWED_USER_ID: "42",
     INTERACTION_ROUTER: testRouter.namespace,
+    APP_DB: createTestAppDb(),
   } as unknown as Env
 }
 
@@ -239,7 +240,8 @@ function telegramMock() {
 async function run(step: ReturnType<typeof createStep>, requestText?: string, timeZone?: string): Promise<void> {
   const workflow = new CalendarWorkflow({} as never, {} as never)
   const env = environment()
-  if (timeZone) env.TIMEZONE = timeZone
+  if (timeZone)
+    env.APP_DB?.prepare("UPDATE user_profile SET timezone = ? WHERE singleton_key = 'primary'").bind(timeZone).run()
   Object.assign(workflow, { env })
   await (workflow as unknown as { run: (event: unknown, step: unknown) => Promise<void> }).run(
     workflowEvent(requestText),

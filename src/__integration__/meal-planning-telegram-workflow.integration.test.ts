@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vitest"
+import { createTestAppDb } from "../__tests__/d1-test-db"
 import { workflowTimeoutError } from "../__tests__/fixtures/workflow-timeout"
 import { mealPlanSelectionCandidateToWire, mealPlanSelectionPatchToWire } from "../agent/meal-planning"
 import { deterministicWorkflowId } from "../core/edit-workflow"
@@ -345,14 +346,14 @@ function runtimeEnv(overrides: Partial<Env>): {
   const { db, d1 } = createClockedD1TestDb()
   const router = createFakeInteractionRouter()
   const env = {
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
     TELEGRAM_ALLOWED_USER_ID: "42",
     LLM_API_KEY: "key",
     LLM_PROVIDER: "deepseek",
     LLM_MODEL: "deepseek-flash",
     LLM_MAX_RETRIES: "0",
-    TIMEZONE: "Asia/Kolkata",
+    APP_DB: createTestAppDb({ userId: overrides.TELEGRAM_ALLOWED_USER_ID ?? "42" }),
     INTERACTION_ROUTER: router.namespace,
     MEAL_PLANNING_DB: d1,
     PIPELINE_WORKFLOW: {} as never,
@@ -682,7 +683,12 @@ describe("agent-centered meal-planning Telegram integration", () => {
     await handleTelegramWebhook(message("/mealplan this week"), env)
     await startedWorkflowRun(wf, env).run
     const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
-    if (reason === "timezone-changed") env.TIMEZONE = "Europe/London"
+    if (reason === "timezone-changed")
+      env.APP_DB?.prepare(
+        "UPDATE user_profile SET timezone = 'Europe/London', revision = revision + 1 WHERE singleton_key = 'primary'",
+      )
+        .bind()
+        .run()
     else
       db.prepare(
         "UPDATE meal_profile SET schedule_json = json_set(schedule_json, '$.days', json('[]')) WHERE chat_id = '100'",
@@ -1419,16 +1425,15 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       script: outputFiles[0].text,
       compatibilityDate: "2026-07-08",
       bindings: {
-        TELEGRAM_BOT_TOKEN: "test",
+        TELEGRAM_BOT_TOKEN: "123:test",
         TELEGRAM_ALLOWED_USER_ID: "42",
-        TIMEZONE: "Asia/Kolkata",
         LOG_LEVEL: "error",
         LLM_MAX_RETRIES: "0",
         PROBE_RECOVERING: "",
       },
       workflows: { MEAL_PLANNING_WORKFLOW: { name: "meal-recovery", className: "MealProbe" } },
       durableObjects: { INTERACTION_ROUTER: { className: "InteractionRouterDO", useSQLite: true } },
-      d1Databases: { MEAL_PLANNING_DB: "meal-db" },
+      d1Databases: { MEAL_PLANNING_DB: "meal-db", APP_DB: "kipp-app" },
       d1Persist: join(persistence, "d1"),
       workflowsPersist: join(persistence, "workflows"),
       durableObjectsPersist: join(persistence, "router"),
@@ -1504,6 +1509,22 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       for (const file of (await readdir("migrations")).filter((name) => name.endsWith(".sql")).sort()) {
         await d1.exec((await readFile(join("migrations", file), "utf8")).replace(/--[^\n]*/g, "").replace(/\n/g, " "))
       }
+      const appDb = (await (runtime as unknown as { getD1Database(name: string): Promise<D1Database> }).getD1Database(
+        "APP_DB",
+      )) as unknown as D1Database
+      await appDb
+        .prepare(
+          (await readFile("app-migrations/0001_user_profile.sql", "utf8"))
+            .replace(/--[^\n]*/g, " ")
+            .replace(/\n/g, " "),
+        )
+        .run()
+      await appDb
+        .prepare(
+          "INSERT OR IGNORE INTO user_profile VALUES ('primary','profile-meal','123','42',?, 'Asia/Kolkata', ?, 1, ?, ?)",
+        )
+        .bind(JSON.stringify({ version: 1 }), JSON.stringify({ version: 1 }), Date.now(), Date.now())
+        .run()
       expect((await runtime.dispatchFetch("http://probe/generate")).ok).toBe(true)
       await waitFor(async () => (await status("generation")) === "complete")
       expect((await state()).active.plan.currentVersion).toBe(1)

@@ -55,6 +55,12 @@ database_name = "meal-planning"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
 
+[[d1_databases]]
+binding = "APP_DB"
+database_name = "kipp-app"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "app-migrations"
+
 # KV cache for optional recipe-video enrichment (24 h per-key expiry; set in
 # the deployed/environment config where the namespace is provisioned).
 # [[kv_namespaces]]
@@ -69,13 +75,10 @@ crons = ["0 9 * * *", "0 8 * * 1", "0 9 * * 1", "15 * * * *"]
 
 # --- Vars (non-sensitive config; for dashboard deploy set these in the dashboard) ---
 [vars]
-SUBSTACK_RSS_URL = "https://your-name.substack.com/feed"
 # LLM_MODEL = "gemini-3-flash-preview"
 LLM_MODEL = "deepseek-flash"
 DATA_REPO_BRANCH = "main"
 POSTING_CADENCE_DAYS = "7"
-LINKEDIN_AUTHOR_URN = "urn:li:person:your-linkedin-person-urn"
-TIMEZONE = "Asia/Kolkata"
 WAIT_FOR_FEEDBACK_HOURS = "12"
 LLM_PROVIDER = "deepseek"
 LLM_MAX_RETRIES = "3"
@@ -90,7 +93,6 @@ TOKEN_ENCRYPTION_KEY_IDS = "k20260720a"
 # PROMPT_STYLE_PATH = "prompts/style-prompt.md"
 
 # --- Notion (Ideas data source) ---
-NOTION_IDEAS_DATA_SOURCE_ID = "your-notion-data-source-id"
 # NOTION_FREE_TIER = "false"   # set to "false" to disable the 350 ms request throttle
 
 # --- Secrets (set via `wrangler secrets put`; for local dev set in .dev.vars) ---

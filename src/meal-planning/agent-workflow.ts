@@ -10,6 +10,7 @@ import { computeVersionCost, formatCostLine } from "../core/cost"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { localDateAt } from "../core/time"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowInteractionKind } from "../core/types"
+import { requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { createTelegramClient } from "../integrations/telegram"
 import { createToolProvider, type ToolConversationMessage, type ToolProviderRequestEvent } from "../providers"
@@ -434,7 +435,7 @@ export async function runAgentCenteredMealPlanningWorkflow(
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "meal-planning-workflow-run", outcome: "started" })
   const store = createStore(env)
-  const timezone = env.TIMEZONE || MEAL_PLANNING_TIMEZONE_DEFAULT
+  const timezone = (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT
 
   const admission = await prepareMealGeneration(env, step, event, store, timezone)
   if (!admission) return

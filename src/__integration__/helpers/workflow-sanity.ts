@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -17,7 +17,11 @@ export const SANITY_LIMITS = {
 
 type TelegramMessage = ReturnType<ReturnType<typeof createFakeNetwork>["getState"]>["telegramMessages"][number]
 type NodeRequest = { url: string; method: string; text(): Promise<string> }
-type Runtime = { dispatchFetch(url: string, init?: RequestInit): Promise<Response>; dispose(): Promise<void> }
+type Runtime = {
+  dispatchFetch(url: string, init?: RequestInit): Promise<Response>
+  dispose(): Promise<void>
+  getD1Database(name: string): Promise<D1Database>
+}
 
 // These controls and observers exist only in the test bundle, never in src/index.ts.
 const entry = `
@@ -186,7 +190,7 @@ export async function createWorkflowSanity(options: {
       ...(options.notesWritingRetries !== undefined
         ? { SANITY_NOTES_WRITING_RETRIES: options.notesWritingRetries }
         : {}),
-      TELEGRAM_BOT_TOKEN: "synthetic:bot",
+      TELEGRAM_BOT_TOKEN: "123:synthetic",
       TELEGRAM_WEBHOOK_SECRET: "sanity-secret",
       TELEGRAM_ALLOWED_USER_ID: "42",
       LLM_PROVIDER: "deepseek",
@@ -194,21 +198,18 @@ export async function createWorkflowSanity(options: {
       LLM_API_KEY: "intercepted-model-token",
       OPENROUTER_API_KEY: "intercepted-openrouter-token",
       LLM_MAX_RETRIES: "0",
-      ...(options.timeZone !== null ? { TIMEZONE: options.timeZone ?? "Asia/Kolkata" } : {}),
       WAIT_FOR_FEEDBACK_HOURS: "12",
       GITHUB_PAT: "synthetic",
       DATA_REPO_OWNER: "test",
       DATA_REPO_NAME: "test",
       NOTION_API_KEY: "synthetic",
-      NOTION_IDEAS_DATA_SOURCE_ID: "test",
-      LINKEDIN_AUTHOR_URN: "urn:li:person:synthetic",
       BUFFER_CLIENT_ID: "synthetic-buffer-client",
       BUFFER_CLIENT_SECRET: "synthetic-buffer-secret",
       BUFFER_REDIRECT_ORIGIN: "https://kipp.test",
-      BUFFER_SUBSTACK_CHANNEL_ID: "buffer-channel",
       TOKEN_ENCRYPTION_KEY_IDS: "sanity",
       TOKEN_ENCRYPTION_KEY_sanity: Buffer.alloc(32, 7).toString("base64url"),
     },
+    d1Databases: { APP_DB: "kipp-app-sanity" },
     workflows: {
       PIPELINE_WORKFLOW: { name: "sanity-linkedin", className: "LinkedInProbe" },
       CALENDAR_WORKFLOW: { name: "sanity-calendar", className: "CalendarProbe" },
@@ -394,6 +395,34 @@ export async function createWorkflowSanity(options: {
     },
   }
   let runtime: Runtime = new Miniflare(runtimeOptions)
+  const initializeProfileDb = async () => {
+    const db = await runtime.getD1Database("APP_DB")
+    await db
+      .prepare(
+        (await readFile("app-migrations/0001_user_profile.sql", "utf8")).replace(/--[^\n]*/g, " ").replace(/\n/g, " "),
+      )
+      .run()
+    await db
+      .prepare(`INSERT OR IGNORE INTO user_profile (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
+      VALUES ('primary', 'profile-sanity', '123', '42', ?, ?, ?, 1, ?, ?)`)
+      .bind(
+        JSON.stringify({
+          version: 1,
+          linkedin: { authorUrn: "urn:li:person:synthetic" },
+          buffer: { substackChannelId: "buffer-channel" },
+        }),
+        options.timeZone === null ? null : (options.timeZone ?? "Asia/Kolkata"),
+        JSON.stringify({
+          version: 1,
+          substack: { rssUrl: "https://test.substack.com/feed" },
+          notion: { ideasDataSourceId: "test" },
+        }),
+        Date.now(),
+        Date.now(),
+      )
+      .run()
+  }
+  await initializeProfileDb()
   const timer = setTimeout(
     () => abort.abort(new Error("Scenario wall-clock budget exceeded")),
     Math.max(0, deadline - Date.now()),
@@ -467,6 +496,7 @@ export async function createWorkflowSanity(options: {
       if (!persistence) throw new Error("Persistent runtime was not requested")
       await runtime.dispose()
       runtime = new Miniflare(runtimeOptions)
+      await initializeProfileDb()
     },
     setBufferGrant: async (nearExpiry = false, accountId = "buffer-account") => {
       const response = await runtime.dispatchFetch(

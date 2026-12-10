@@ -5,7 +5,7 @@ import { createBaseEnv, createFakeNetwork, createFakeWorkflowBinding } from "./s
 const RSS_FEED_URL = "https://newsletter.test/feed"
 
 const baseEnv = (overrides?: Parameters<typeof createBaseEnv>[0]) =>
-  createBaseEnv({ SUBSTACK_RSS_URL: RSS_FEED_URL, ...overrides })
+  createBaseEnv({ profileRssUrl: RSS_FEED_URL, ...overrides })
 
 const RSS_ITEM_XML = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">

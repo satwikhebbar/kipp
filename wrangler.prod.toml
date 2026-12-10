@@ -80,6 +80,12 @@ database_name = "meal-planning"
 database_id = "466f87cc-c58c-4103-aa46-c20169b57d6e"
 migrations_dir = "migrations"
 
+[[d1_databases]]
+binding = "APP_DB"
+database_name = "kipp-app"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "app-migrations"
+
 [[kv_namespaces]]
 binding = "RECIPE_VIDEO_CACHE"
 id = "5ad314a012d44e9b9aabf70d86279915"

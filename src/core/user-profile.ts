@@ -1,0 +1,208 @@
+import { z } from "zod"
+import type { Env } from "./types"
+
+const MAX_PROFILE_IDENTIFIER_LENGTH = 128
+
+const linkedinSchema = z
+  .object({
+    authorUrn: z
+      .string()
+      .regex(/^urn:li:person:[A-Za-z0-9_-]+$/)
+      .optional(),
+  })
+  .strict()
+const bufferSchema = z
+  .object({ substackChannelId: z.string().min(1).max(MAX_PROFILE_IDENTIFIER_LENGTH).optional() })
+  .strict()
+const destinationSchema = z
+  .object({ version: z.literal(1), linkedin: linkedinSchema.optional(), buffer: bufferSchema.optional() })
+  .strict()
+const sourceSchema = z
+  .object({
+    version: z.literal(1),
+    substack: z
+      .object({
+        rssUrl: z
+          .string()
+          .url()
+          .refine((value) => ["http:", "https:"].includes(new URL(value).protocol))
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    notion: z
+      .object({ ideasDataSourceId: z.string().min(1).max(MAX_PROFILE_IDENTIFIER_LENGTH).optional() })
+      .strict()
+      .optional(),
+  })
+  .strict()
+
+export type ProfileDestinations = z.infer<typeof destinationSchema>
+export type ProfileSources = z.infer<typeof sourceSchema>
+export interface UserProfile {
+  id: string
+  telegramBotId: string
+  telegramUserId: string
+  destinations: ProfileDestinations
+  timezone: string | null
+  sources: ProfileSources
+  revision: number
+  createdAt: number
+  updatedAt: number
+}
+
+interface ProfileRow {
+  user_id: string
+  telegram_bot_id: string
+  telegram_user_id: string
+  destinations_json: string
+  timezone: string | null
+  sources_json: string
+  revision: number
+  created_at: number
+  updated_at: number
+}
+
+export class ProfileConfigurationError extends Error {
+  constructor(message = "User profile is missing or invalid. Ask the operator to configure the Kipp profile.") {
+    super(message)
+    this.name = "ProfileConfigurationError"
+  }
+}
+
+/** Returns the numeric account prefix from a Telegram bot token without retaining the token. */
+export function telegramBotId(token: string): string {
+  const id = token.split(":", 1)[0]
+  if (!/^\d+$/.test(id)) throw new ProfileConfigurationError("The configured Telegram bot token has an invalid bot ID.")
+  return id
+}
+
+/** Validates an IANA timezone while permitting the legacy unset state. */
+function timezoneIsValid(value: string | null): boolean {
+  if (value === null) return true
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Decodes and validates the persisted profile, failing closed on corrupt data. */
+function decode(row: ProfileRow): UserProfile {
+  try {
+    const destinations = destinationSchema.parse(JSON.parse(row.destinations_json))
+    const sources = sourceSchema.parse(JSON.parse(row.sources_json))
+    if (!timezoneIsValid(row.timezone) || !row.telegram_bot_id || !row.telegram_user_id || !row.user_id)
+      throw new Error("invalid profile fields")
+    return {
+      id: row.user_id,
+      telegramBotId: row.telegram_bot_id,
+      telegramUserId: row.telegram_user_id,
+      destinations,
+      timezone: row.timezone,
+      sources,
+      revision: row.revision,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  } catch {
+    throw new ProfileConfigurationError(
+      "The saved Kipp profile is invalid. Correct it through the protected profile setup endpoint.",
+    )
+  }
+}
+
+/** Loads the singleton profile, returning null only when it has not been created. */
+export async function getUserProfile(env: Env): Promise<UserProfile | null> {
+  if (!env.APP_DB) throw new ProfileConfigurationError("The Kipp application database is unavailable.")
+  const row = await env.APP_DB.prepare("SELECT * FROM user_profile WHERE singleton_key = 'primary'")
+    .bind()
+    .first<ProfileRow>()
+  return row ? decode(row) : null
+}
+
+/** Loads a profile and verifies its bot and owner against deployment configuration. */
+export async function requireUserProfile(env: Env): Promise<UserProfile> {
+  const profile = await getUserProfile(env)
+  const owner = env.TELEGRAM_ALLOWED_USER_ID?.trim()
+  if (
+    !profile ||
+    !owner ||
+    profile.telegramUserId !== owner ||
+    profile.telegramBotId !== telegramBotId(env.TELEGRAM_BOT_TOKEN)
+  )
+    throw new ProfileConfigurationError(
+      "Kipp profile, Telegram bot, and TELEGRAM_ALLOWED_USER_ID must be configured to the same owner.",
+    )
+  return profile
+}
+
+/** Validates profile data supplied to the protected operator endpoint. */
+export function validateProfileInput(value: unknown): Omit<UserProfile, "id" | "revision" | "createdAt" | "updatedAt"> {
+  const schema = z
+    .object({
+      telegramBotId: z.string().regex(/^\d+$/),
+      telegramUserId: z.string().regex(/^\d+$/),
+      destinations: destinationSchema,
+      timezone: z.string().nullable().refine(timezoneIsValid, "timezone must be a valid IANA timezone"),
+      sources: sourceSchema,
+    })
+    .strict()
+  return schema.parse(value)
+}
+
+/** Creates the singleton once from explicitly supplied legacy configuration. */
+export async function createMigratedProfile(
+  env: Env,
+  input: ReturnType<typeof validateProfileInput>,
+): Promise<UserProfile> {
+  if (!env.APP_DB) throw new ProfileConfigurationError("The Kipp application database is unavailable.")
+  const now = Date.now()
+  const id = crypto.randomUUID()
+  const result = await env.APP_DB.prepare(`INSERT OR IGNORE INTO user_profile
+    (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
+    VALUES ('primary', ?, ?, ?, ?, ?, ?, 1, ?, ?)`)
+    .bind(
+      id,
+      input.telegramBotId,
+      input.telegramUserId,
+      JSON.stringify(input.destinations),
+      input.timezone,
+      JSON.stringify(input.sources),
+      now,
+      now,
+    )
+    .run()
+  if (!result.meta.changes)
+    throw new ProfileConfigurationError("A Kipp profile already exists; create-only migration left it unchanged.")
+  return (await getUserProfile(env)) as UserProfile
+}
+
+/** Replaces mutable profile configuration only when revision and owner still match. */
+export async function replaceUserProfile(
+  env: Env,
+  revision: number,
+  input: ReturnType<typeof validateProfileInput>,
+): Promise<UserProfile> {
+  if (!env.APP_DB) throw new ProfileConfigurationError("The Kipp application database is unavailable.")
+  const now = Date.now()
+  const result =
+    await env.APP_DB.prepare(`UPDATE user_profile SET destinations_json = ?, timezone = ?, sources_json = ?,
+    revision = revision + 1, updated_at = ? WHERE singleton_key = 'primary' AND revision = ? AND telegram_bot_id = ? AND telegram_user_id = ?`)
+      .bind(
+        JSON.stringify(input.destinations),
+        input.timezone,
+        JSON.stringify(input.sources),
+        now,
+        revision,
+        input.telegramBotId,
+        input.telegramUserId,
+      )
+      .run()
+  if (!result.meta.changes)
+    throw new ProfileConfigurationError(
+      "Profile revision or identity changed. Reload the current profile before saving.",
+    )
+  return (await getUserProfile(env)) as UserProfile
+}

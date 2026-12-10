@@ -32,7 +32,7 @@ it("discovers only authenticated organizations and validates returned organizati
   expect(JSON.parse(fetch.mock.calls[1][1].body).variables).toEqual({ organizationId: "org-one" })
 })
 it.each([
-  [undefined, {}, false, "Set BUFFER_SUBSTACK_CHANNEL_ID"],
+  [undefined, {}, false, "Kipp profile"],
   ["other", {}, false, "not available"],
   ["substack-one", { service: "linkedin" }, false, "Substack channel"],
   ["substack-one", { isDisconnected: true }, false, "Reconnect"],
