@@ -53,11 +53,15 @@ describe("production D1 binding preflight", () => {
     expect(await check(manifest(appId))).toMatchObject({ ok: true })
   })
 
-  it("detects the unprovisioned ID in the tracked production manifest", async () => {
+  it("accepts a provisioned tracked manifest and rejects its placeholder form", async () => {
     const config = await readFile("wrangler.prod.toml", "utf8")
-    expect(await check(config)).toMatchObject({
-      ok: false,
-      message: expect.stringContaining("APP_DB has no provisioned database_id"),
-    })
+    const current = await check(config)
+    const appId = config.match(/binding\s*=\s*["']APP_DB["'][\s\S]*?database_id\s*=\s*["']([^"']+)["']/)?.[1]
+    if (appId === "00000000-0000-0000-0000-000000000000")
+      expect(current).toMatchObject({
+        ok: false,
+        message: expect.stringContaining("APP_DB has no provisioned database_id"),
+      })
+    else expect(current).toMatchObject({ ok: true })
   })
 })

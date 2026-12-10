@@ -105,7 +105,10 @@ export async function runAgentCenteredCalendarWorkflow(
   editContext?: CalendarEditContext,
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
-  const timeZone = (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT
+  const timeZone = (await step.do(
+    "calendar-agent-time-zone",
+    async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
+  )) as string
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
     async () => Date.now() + CALENDAR_INTERACTION_TTL_MS,
@@ -614,7 +617,7 @@ export async function runAgentCenteredCalendarWorkflow(
         })
       } else {
         selectedPlan = withPlanTitle(selectedPlan, restoreTitle(selectedPlan.proposal.title))
-        await writePlan(env, step, event, selectedPlan, editing, turn)
+        await writePlan(env, step, event, selectedPlan, editing, turn, timeZone)
       }
       calendarWriteOccurred = true
       if (meeting?.kind === "unverified") {
@@ -874,8 +877,8 @@ async function writePlan(
   plan: CalendarPlan,
   editing: boolean,
   turn: number,
+  timeZone: string,
 ): Promise<void> {
-  const timeZone = (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT
   await step.do(`calendar-agent-${editing ? "update" : "create"}-${turn}`, async () => {
     const calendar = createGoogleCalendarClient(env)
     const identity = await managedEventIdentity(event.payload.chatId, event.payload.telegramMessageId)
