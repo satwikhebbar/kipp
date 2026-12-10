@@ -192,14 +192,24 @@ export function createNotionClient(env: {
 }
 
 /** Resolves the Ideas data source from the verified deployment profile. */
-export async function createProfileNotionClient(env: Env): Promise<NotionClient> {
+export async function createProfileNotionClient(env: Env, expectedDataSourceId?: string): Promise<NotionClient> {
   const profile = await requireUserProfile(env)
   const dataSourceId = profile.sources.notion?.ideasDataSourceId
   if (!dataSourceId)
     throw new ProfileConfigurationError(
       "Kipp profile is missing the Notion Ideas data source. Ask the operator to configure it.",
     )
-  return createNotionClient({ ...env, ideasDataSourceId: dataSourceId })
+  if (expectedDataSourceId !== undefined && dataSourceId !== expectedDataSourceId)
+    throw new ProfileNotionSourceChangedError()
+  return createNotionClient({ ...env, ideasDataSourceId: expectedDataSourceId ?? dataSourceId })
+}
+
+/** Raised when an ingest reservation no longer matches the selected Notion source. */
+export class ProfileNotionSourceChangedError extends Error {
+  constructor() {
+    super("The configured Notion Ideas source changed during ingest; retry using the current profile.")
+    this.name = "ProfileNotionSourceChangedError"
+  }
 }
 
 interface NotionMarkdown {

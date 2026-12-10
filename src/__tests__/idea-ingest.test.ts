@@ -12,20 +12,24 @@ interface FakeWorkflowInstance {
 function fakeNotionPages() {
   const pages = new Map<
     string,
-    { page: Record<string, unknown>; markdown: string; kippId: number; idempotencyKey?: string }
+    { page: Record<string, unknown>; markdown: string; kippId: number; dataSourceId: string; idempotencyKey?: string }
   >()
+  const writes: string[] = []
   let nextKippId = 1
 
   const fetchStub = vi.fn(async (url: RequestInfo | URL, opts?: RequestInit) => {
     const urlStr = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
-    if (urlStr === `https://api.notion.com/v1/data_sources/${NOTION_DS}/query`) {
+    const querySource = urlStr.match(/^https:\/\/api\.notion\.com\/v1\/data_sources\/([^/]+)\/query$/)?.[1]
+    if (querySource) {
       const body = JSON.parse(opts?.body as string) as {
         filter?: { property: string; rich_text?: { equals?: string } }
       }
       const key = body.filter?.property === "Idempotency Key" ? body.filter.rich_text?.equals : undefined
       const results = key
-        ? [...pages.values()].filter((p) => p.idempotencyKey === key).map((p) => p.page)
-        : [...pages.values()].map((p) => p.page)
+        ? [...pages.values()]
+            .filter((p) => p.dataSourceId === querySource && p.idempotencyKey === key)
+            .map((p) => p.page)
+        : [...pages.values()].filter((p) => p.dataSourceId === querySource).map((p) => p.page)
       return respond({ object: "list", results, has_more: false, next_cursor: null })
     }
     if (urlStr === "https://api.notion.com/v1/pages" && opts?.method === "POST") {
@@ -36,10 +40,13 @@ function fakeNotionPages() {
           Status?: { status?: { name: string } }
         }
         markdown: string
+        parent: { data_source_id: string }
       }
+      writes.push(body.parent.data_source_id)
       const id = `page_${pages.size + 1}`
       pages.set(id, {
         kippId: nextKippId,
+        dataSourceId: body.parent.data_source_id,
         idempotencyKey: body.properties["Idempotency Key"]?.rich_text?.[0]?.text?.content,
         markdown: body.markdown,
         page: {
@@ -80,7 +87,7 @@ function fakeNotionPages() {
     throw new Error(`Unexpected notion fetch: ${opts?.method ?? "GET"} ${urlStr}`)
   })
 
-  return { fetchStub, pages }
+  return { fetchStub, pages, writes }
 }
 
 function respond(body: unknown, status = 200) {
@@ -98,7 +105,22 @@ function makeHarness() {
   const storage = new Map<string, Map<string, unknown>>()
   const workflows = new Map<string, FakeWorkflowInstance>()
   const notion = fakeNotionPages()
-  const appDb = createTestAppDb()
+  let changeSourceAfterProfileRead: string | null = null
+  const appDb = createTestAppDb({
+    afterProfileRead(db) {
+      if (!changeSourceAfterProfileRead) return
+      const sourceId = changeSourceAfterProfileRead
+      changeSourceAfterProfileRead = null
+      const row = db.prepare("SELECT sources_json FROM user_profile WHERE singleton_key = 'primary'").get() as {
+        sources_json: string
+      }
+      const sources = JSON.parse(row.sources_json) as { notion: { ideasDataSourceId: string } }
+      sources.notion.ideasDataSourceId = sourceId
+      db.prepare("UPDATE user_profile SET sources_json = ? WHERE singleton_key = 'primary'").run(
+        JSON.stringify(sources),
+      )
+    },
+  })
 
   const doStorage = (name: string) => {
     let store = storage.get(name)
@@ -179,7 +201,30 @@ function makeHarness() {
     })
   }
 
-  return { storage, workflows, notion, ingest, start }
+  async function setDataSource(sourceId: string) {
+    const row = await appDb
+      .prepare("SELECT sources_json FROM user_profile WHERE singleton_key = 'primary'")
+      .bind()
+      .first<{ sources_json: string }>()
+    const sources = JSON.parse(row?.sources_json ?? "{}") as { notion: { ideasDataSourceId: string } }
+    sources.notion.ideasDataSourceId = sourceId
+    await appDb
+      .prepare("UPDATE user_profile SET sources_json = ? WHERE singleton_key = 'primary'")
+      .bind(JSON.stringify(sources))
+      .run()
+  }
+
+  return {
+    storage,
+    workflows,
+    notion,
+    ingest,
+    start,
+    setDataSource,
+    changeSourceAfterNextProfileRead(sourceId: string) {
+      changeSourceAfterProfileRead = sourceId
+    },
+  }
 }
 
 afterEach(() => {
@@ -187,6 +232,28 @@ afterEach(() => {
 })
 
 describe("IdeaIngestDO", () => {
+  it("rejects a source change between profile reads and retries against the original source without stale reuse", async () => {
+    const harness = makeHarness()
+    vi.stubGlobal("fetch", harness.notion.fetchStub)
+    harness.changeSourceAfterNextProfileRead("ds-2")
+
+    const raced = await harness.ingest("tg:source-race", "Source-bound idea")
+    expect(raced.status).toBe(409)
+    expect(harness.notion.fetchStub).not.toHaveBeenCalled()
+    expect(harness.notion.writes).toEqual([])
+
+    await harness.setDataSource(NOTION_DS)
+    const retry = await harness.ingest("tg:source-race", "Source-bound idea")
+    expect(retry.status).toBe(200)
+    const retryBody = (await retry.json()) as { pageId: string }
+    expect(harness.notion.writes).toEqual([NOTION_DS])
+
+    const duplicate = await harness.ingest("tg:source-race", "Source-bound idea duplicate")
+    expect(duplicate.status).toBe(200)
+    await expect(duplicate.json()).resolves.toMatchObject({ pageId: retryBody.pageId })
+    expect(harness.notion.writes).toEqual([NOTION_DS])
+  })
+
   it("ingest creates one page and one workflow instance for a duplicate key", async () => {
     const harness = makeHarness()
     vi.stubGlobal("fetch", harness.notion.fetchStub)

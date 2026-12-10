@@ -1,4 +1,4 @@
-import { createProfileNotionClient } from "../integrations/notion"
+import { createProfileNotionClient, type NotionClient, ProfileNotionSourceChangedError } from "../integrations/notion"
 import { createIdeaManager, type IdeaInput } from "../linkedin/ideas/manager"
 import type { Env, Source } from "./types"
 import { ProfileConfigurationError, requireUserProfile } from "./user-profile"
@@ -80,7 +80,14 @@ export class IdeaIngestDO implements DurableObject {
     const profile = await requireUserProfile(this.env)
     if (profile.sources.notion?.ideasDataSourceId !== sourceDataSourceId)
       return new Response("Notion source changed; retry against the current profile", { status: 409 })
-    const manager = createIdeaManager(await createProfileNotionClient(this.env))
+    let notionClient: NotionClient
+    try {
+      notionClient = await createProfileNotionClient(this.env, sourceDataSourceId)
+    } catch (error) {
+      if (error instanceof ProfileNotionSourceChangedError) return new Response(error.message, { status: 409 })
+      throw error
+    }
+    const manager = createIdeaManager(notionClient)
     // Serialize read-create-persist so concurrent ingest:{key} requests cannot
     // both see an empty record and create duplicate Notion pages. createIdea
     // awaits outbound Notion calls, which would otherwise open the input gate.
