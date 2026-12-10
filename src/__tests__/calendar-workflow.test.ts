@@ -314,6 +314,23 @@ describe("agent-centered CalendarWorkflow", () => {
     )
   })
 
+  it("sends profile setup guidance when the checkpoint replays an unconfigured outcome", async () => {
+    const env = environment()
+    const telegram = telegramMock()
+    const step = createStep()
+    step.do.mockResolvedValueOnce({ configured: false })
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+
+    await workflow.run(workflowEvent() as never, step as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(telegram).toHaveBeenCalledWith(
+      expect.stringContaining("sendMessage"),
+      expect.objectContaining({ body: expect.stringContaining("Kipp profile setup is incomplete") }),
+    )
+  })
+
   it.each([
     "notify",
     "register",

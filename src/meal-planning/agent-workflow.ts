@@ -438,23 +438,36 @@ export async function runAgentCenteredMealPlanningWorkflow(
   const retryIdentity = event.payload.retry?.identity
   let timezone: string
   try {
-    timezone = (await step.do(
-      "meal-planning-time-zone",
-      async () => (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
-    )) as string
-  } catch (error) {
-    if (isWorkflowInterruption(error)) throw error
-    if (!retryIdentity) {
-      if (!(error instanceof ProfileConfigurationError)) throw error
-      await notify(
-        env,
-        step,
-        event.payload.chatId,
-        "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
-        "meal-planning-profile-setup-required",
-      )
+    const profile = (await step.do("meal-planning-time-zone", async () => {
+      try {
+        return {
+          configured: true as const,
+          timezone: (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
+        }
+      } catch (error) {
+        if (isWorkflowInterruption(error)) throw error
+        if (error instanceof ProfileConfigurationError) return { configured: false as const }
+        throw error
+      }
+    })) as { configured: true; timezone: string } | { configured: false }
+    if (!profile.configured) {
+      if (retryIdentity) {
+        await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
+      } else {
+        await notify(
+          env,
+          step,
+          event.payload.chatId,
+          "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+          "meal-planning-profile-setup-required",
+        )
+      }
       return
     }
+    timezone = profile.timezone
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
+    if (!retryIdentity) throw error
     await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
     return
   }

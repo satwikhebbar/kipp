@@ -107,23 +107,36 @@ export async function runAgentCenteredCalendarWorkflow(
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
   let timeZone: string
   try {
-    timeZone = editContext
-      ? editContext.timeZone
-      : ((await step.do(
-          "calendar-agent-time-zone",
-          async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
-        )) as string)
+    if (editContext) {
+      timeZone = editContext.timeZone
+    } else {
+      const profile = (await step.do("calendar-agent-time-zone", async () => {
+        try {
+          return {
+            configured: true as const,
+            timeZone: (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
+          }
+        } catch (error) {
+          if (isWorkflowInterruption(error)) throw error
+          if (error instanceof ProfileConfigurationError) return { configured: false as const }
+          throw error
+        }
+      })) as { configured: true; timeZone: string } | { configured: false }
+      if (!profile.configured) {
+        await notify(
+          env,
+          step,
+          event.payload.chatId,
+          "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+          "profile-setup-required",
+        )
+        return
+      }
+      timeZone = profile.timeZone
+    }
   } catch (error) {
     if (isWorkflowInterruption(error)) throw error
-    if (!(error instanceof ProfileConfigurationError)) throw error
-    await notify(
-      env,
-      step,
-      event.payload.chatId,
-      "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
-      "profile-setup-required",
-    )
-    return
+    throw error
   }
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
