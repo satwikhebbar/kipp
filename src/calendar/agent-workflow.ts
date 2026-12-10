@@ -4,7 +4,7 @@ import { presentConversationTurn } from "../core/conversation-presenter"
 import { type ConversationTurnCoordinator, createConversationTurn } from "../core/conversation-turn"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type WorkflowInteractionKind } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption } from "../core/workflow-events"
 import {
   type CalendarAttendee,
@@ -105,12 +105,26 @@ export async function runAgentCenteredCalendarWorkflow(
   editContext?: CalendarEditContext,
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
-  const timeZone = editContext
-    ? editContext.timeZone
-    : ((await step.do(
-        "calendar-agent-time-zone",
-        async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
-      )) as string)
+  let timeZone: string
+  try {
+    timeZone = editContext
+      ? editContext.timeZone
+      : ((await step.do(
+          "calendar-agent-time-zone",
+          async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
+        )) as string)
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
+    if (!(error instanceof ProfileConfigurationError)) throw error
+    await notify(
+      env,
+      step,
+      event.payload.chatId,
+      "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+      "profile-setup-required",
+    )
+    return
+  }
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
     async () => Date.now() + CALENDAR_INTERACTION_TTL_MS,

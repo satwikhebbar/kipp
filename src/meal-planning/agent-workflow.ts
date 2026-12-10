@@ -10,7 +10,7 @@ import { computeVersionCost, formatCostLine } from "../core/cost"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { localDateAt } from "../core/time"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowInteractionKind } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { createTelegramClient } from "../integrations/telegram"
 import { createToolProvider, type ToolConversationMessage, type ToolProviderRequestEvent } from "../providers"
@@ -444,7 +444,17 @@ export async function runAgentCenteredMealPlanningWorkflow(
     )) as string
   } catch (error) {
     if (isWorkflowInterruption(error)) throw error
-    if (!retryIdentity) throw error
+    if (!retryIdentity) {
+      if (!(error instanceof ProfileConfigurationError)) throw error
+      await notify(
+        env,
+        step,
+        event.payload.chatId,
+        "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+        "meal-planning-profile-setup-required",
+      )
+      return
+    }
     await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
     return
   }

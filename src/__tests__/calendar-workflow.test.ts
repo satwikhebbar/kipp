@@ -298,6 +298,22 @@ describe("agent-centered CalendarWorkflow", () => {
     vitest.unstubAllGlobals()
   })
 
+  it("sends profile setup guidance when the owner profile cannot be loaded", async () => {
+    const env = environment()
+    env.APP_DB = undefined as never
+    const telegram = telegramMock()
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+
+    await workflow.run(workflowEvent() as never, createStep() as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(telegram).toHaveBeenCalledWith(
+      expect.stringContaining("sendMessage"),
+      expect.objectContaining({ body: expect.stringContaining("Kipp profile setup is incomplete") }),
+    )
+  })
+
   it.each([
     "notify",
     "register",
