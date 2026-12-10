@@ -109,7 +109,7 @@ it("splits only oversized reviews and publishes the literal Note without comment
     expect(messages.every((message) => String(message.text).length <= 4000)).toBe(true)
     expect(messages.slice(0, -1).every((message) => !message.replyMarkup)).toBe(true)
     expect(messages.map((message) => message.text).join("")).toBe(
-      `Kept every supplied detail.\n\nTiming: publish immediately after approval. Reply with feedback or tap Revise.\n\n─── Note ───\n\n${note}`,
+      `Kept every supplied detail.\nBuffer destination: buffer-channel\n\nTiming: publish immediately after approval. Reply with feedback or tap Revise.\n\n─── Note ───\n\n${note}`,
     )
     await h.click(last, /^Publish$/)
     await h.waitStatus("notes")
@@ -364,7 +364,7 @@ it("takes authenticated /note through exact approval and immediate Buffer accept
     const messages = h.network.getState().telegramMessages
     expect(messages.filter((m) => m.messageId >= review.messageId)).toHaveLength(1)
     expect(review.text).toBe(
-      `One concrete idea, in the author's voice.\n\nTiming: publish immediately after approval. Reply with feedback or tap Revise.\n\n─── Note ───\n\n${NOTE}`,
+      `One concrete idea, in the author's voice.\nBuffer destination: buffer-channel\n\nTiming: publish immediately after approval. Reply with feedback or tap Revise.\n\n─── Note ───\n\n${NOTE}`,
     )
     expect(h.state.bufferWrites).toHaveLength(0)
     expect(await h.click(review, /^Publish$/, 90)).toBe(200)

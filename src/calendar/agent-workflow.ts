@@ -4,6 +4,7 @@ import { presentConversationTurn } from "../core/conversation-presenter"
 import { type ConversationTurnCoordinator, createConversationTurn } from "../core/conversation-turn"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type WorkflowInteractionKind } from "../core/types"
+import { requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption } from "../core/workflow-events"
 import {
   type CalendarAttendee,
@@ -104,7 +105,7 @@ export async function runAgentCenteredCalendarWorkflow(
   editContext?: CalendarEditContext,
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
-  const timeZone = env.TIMEZONE || CALENDAR_TIMEZONE_DEFAULT
+  const timeZone = (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
     async () => Date.now() + CALENDAR_INTERACTION_TTL_MS,
@@ -874,7 +875,7 @@ async function writePlan(
   editing: boolean,
   turn: number,
 ): Promise<void> {
-  const timeZone = env.TIMEZONE || CALENDAR_TIMEZONE_DEFAULT
+  const timeZone = (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT
   await step.do(`calendar-agent-${editing ? "update" : "create"}-${turn}`, async () => {
     const calendar = createGoogleCalendarClient(env)
     const identity = await managedEventIdentity(event.payload.chatId, event.payload.telegramMessageId)

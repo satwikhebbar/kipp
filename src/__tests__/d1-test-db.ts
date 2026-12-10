@@ -85,6 +85,51 @@ export function createD1TestDb(
   return { db, d1: createD1Adapter(db, beforeExecute) }
 }
 
+/** Creates an in-memory D1 adapter by applying migrations from another directory. */
+export function createD1TestDbFromDirectory(migrationsDir: string): { db: DatabaseSync; d1: D1Database } {
+  const db = new DatabaseSync(":memory:")
+  for (const migration of readdirSync(migrationsDir)
+    .filter((name) => name.endsWith(".sql"))
+    .sort())
+    db.exec(readFileSync(join(migrationsDir, migration), "utf8"))
+  return { db, d1: createD1Adapter(db) }
+}
+
+export function createTestAppDb(
+  options: {
+    userId?: string
+    botId?: string
+    timezone?: string | null
+    authorUrn?: string
+    channelId?: string
+    rssUrl?: string
+    dataSourceId?: string
+  } = {},
+): D1Database {
+  const { db, d1 } = createD1TestDbFromDirectory("app-migrations")
+  const now = Date.now()
+  db.prepare(`INSERT INTO user_profile (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
+    VALUES ('primary', ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(
+    "profile-test",
+    options.botId ?? "123",
+    options.userId ?? "42",
+    JSON.stringify({
+      version: 1,
+      ...(options.authorUrn === "" ? {} : { linkedin: { authorUrn: options.authorUrn ?? "urn:li:person:synthetic" } }),
+      buffer: { substackChannelId: options.channelId ?? "buffer-channel" },
+    }),
+    options.timezone === undefined ? "Asia/Kolkata" : options.timezone,
+    JSON.stringify({
+      version: 1,
+      substack: { rssUrl: options.rssUrl ?? "https://test.substack.com/feed" },
+      notion: { ideasDataSourceId: options.dataSourceId ?? "ds-1" },
+    }),
+    now,
+    now,
+  )
+  return d1
+}
+
 /** Shares the workflow fixture clock with SQLite. Store tests use the real database clock by default. */
 export function createClockedD1TestDb(
   now: () => string = () => new Date().toISOString(),

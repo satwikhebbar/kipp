@@ -191,8 +191,8 @@ test confirms no visible behavior regression.
 ### Phase 2 — Calendar core: safe simple one-offs
 
 Add Google Cloud OAuth setup, encrypted provider-namespaced Calendar tokens,
-primary-calendar access, and shared `TIMEZONE` configuration with
-`Asia/Kolkata` as the initial value. Add the explicit `/calendar <request>`
+primary-calendar access, and shared profile timezone configuration with
+`Asia/Kolkata` as the unset default. Add the explicit `/calendar <request>`
 Telegram entry point and Calendar's bounded, native-tool-enabled planning loop.
 
 Ship clear, conflict-free personal one-off blocks with validated defaults,

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { TranscriptTooLargeError } from "../core/conversation"
 import type { Env } from "../core/types"
+import { createTestAppDb } from "./d1-test-db"
 import { workflowTimeoutError } from "./fixtures/workflow-timeout"
 
 vi.mock("cloudflare:workers", () => {
@@ -177,21 +178,19 @@ function mockEnv(): Env {
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    SUBSTACK_RSS_URL: "https://test.substack.com/feed",
     LLM_API_KEY: "key",
     LLM_PROVIDER: "gemini",
     OPENROUTER_API_KEY: "openrouter-key",
+    APP_DB: createTestAppDb({ authorUrn: "urn:li:person:123" }),
     POSTING_CADENCE_DAYS: "7",
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "secret",
     TELEGRAM_ALLOWED_USER_ID: "42",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     WAIT_FOR_FEEDBACK_HOURS: "168",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     TOKEN_VAULT: {
       idFromName: () => "mock-do-id",
@@ -244,12 +243,23 @@ describe("PipelineWorkflow", () => {
   }
 
   function makeStep() {
-    return { do: stepDo, waitForEvent, sleep: vi.fn(), sleepUntil: vi.fn() }
+    const authorizedWait = (...args: Parameters<typeof waitForEvent>) =>
+      waitForEvent(...args).then((reply: { type: string; payload?: unknown } | null | undefined) =>
+        reply && reply.type !== "timeout"
+          ? { ...reply, payload: { ...(reply.payload as Record<string, unknown>), userId: 42 } }
+          : reply,
+      )
+    return { do: stepDo, waitForEvent: authorizedWait, sleep: vi.fn(), sleepUntil: vi.fn() }
   }
 
   function makeEvent() {
     return {
-      payload: { pageId: "page_1", ideaId: "1", source: "manual" },
+      payload: {
+        pageId: "page_1",
+        ideaId: "1",
+        source: "manual",
+        identity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
+      },
       instanceId: "wf-1",
       timestamp: new Date(),
       workflowName: "",
@@ -306,7 +316,6 @@ describe("PipelineWorkflow", () => {
       ...mockEnv(),
       ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
       LINKEDIN_ACCESS_TOKEN: "",
-      LINKEDIN_AUTHOR_URN: "urn:li:person:123",
       LINKEDIN_CLIENT_ID: "client-id",
       LINKEDIN_CLIENT_SECRET: "client-secret",
       DEPLOYMENT_ENV: "development",
@@ -343,7 +352,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -366,6 +374,33 @@ describe("PipelineWorkflow", () => {
     } finally {
       clock.mockRestore()
     }
+  })
+
+  it("rejects LinkedIn approval when the profile destination changes after review", async () => {
+    testRun()
+    mockCreateGenerator.mockResolvedValueOnce({ text: "Reviewed draft", usage: { inputTokens: 5, outputTokens: 3 } })
+    const { fetchMock, linkedinDrafts, patches, telegramTexts } = buildFetch([BASE_PAGE])
+    vi.stubGlobal("fetch", fetchMock)
+    const env = mockEnv()
+    waitForEvent.mockImplementationOnce(async () => {
+      await env.APP_DB?.prepare(
+        "UPDATE user_profile SET destinations_json = ?, revision = revision + 1 WHERE singleton_key = 'primary'",
+      )
+        .bind(JSON.stringify({ version: 1, linkedin: { authorUrn: "urn:li:person:replacement" } }))
+        .run()
+      return { type: "event", payload: { text: "__approve__", userId: 42 } }
+    })
+    const wf = new PipelineWorkflow({} as never, {} as never)
+    Object.assign(wf, { env: { ...env, LINKEDIN_ACCESS_TOKEN: "valid-token" } })
+
+    const outcome = await (
+      wf as unknown as { run: (event: unknown, step: unknown) => Promise<{ outcome: string }> }
+    ).run(makeEvent(), makeStep())
+
+    expect(outcome).toEqual({ outcome: "not-configured" })
+    expect(linkedinDrafts).toEqual([])
+    expect(patchedStatuses(patches)).not.toContain("finalized")
+    expect(telegramTexts.some((text) => text.includes("destination or owner changed"))).toBe(true)
   })
 
   it("does not mark approval expired when waiting fails for an unexpected reason", async () => {
@@ -433,7 +468,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -520,7 +554,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -559,7 +592,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -598,7 +630,6 @@ describe("PipelineWorkflow", () => {
     Object.assign(wf, {
       env: {
         ...mockEnv(),
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         TOKEN_VAULT: {
           idFromName: () => "mock-do-id",
           get: () => ({ fetch: () => Promise.resolve(new Response("unavailable", { status: 500 })) }),
@@ -777,7 +808,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -820,7 +850,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -920,7 +949,7 @@ describe("PipelineWorkflow", () => {
     expect(mockProviderSelection).toHaveBeenCalledTimes(2)
   })
 
-  it("marks idea expired without Telegram when no chatId is resolved", async () => {
+  it("uses the verified profile owner chat when an idea has no originating chat", async () => {
     const responses = [{ text: "Draft", usage: { inputTokens: 100, outputTokens: 50, reportedCostUsd: 0.001 } }]
     let callIdx = 0
     const noChatPage = { ...BASE_PAGE, chatId: undefined }
@@ -932,11 +961,11 @@ describe("PipelineWorkflow", () => {
     vi.stubGlobal("fetch", fetchMock)
 
     const wf = new PipelineWorkflow({} as never, {} as never)
-    Object.assign(wf, { env: { ...mockEnv(), TELEGRAM_ALLOWED_USER_ID: "" } })
+    Object.assign(wf, { env: mockEnv() })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(makeEvent(), makeStep())
 
-    expect(telegramTexts).toHaveLength(0)
+    expect(telegramTexts.length).toBeGreaterThan(0)
     expect(patchedStatuses(patches)).toContain("awaiting-feedback-expired")
   })
 
@@ -956,7 +985,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",
@@ -1006,7 +1034,6 @@ describe("PipelineWorkflow", () => {
         ...mockEnv(),
         ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
         LINKEDIN_ACCESS_TOKEN: "valid-token",
-        LINKEDIN_AUTHOR_URN: "urn:li:person:123",
         LINKEDIN_CLIENT_ID: "client-id",
         LINKEDIN_CLIENT_SECRET: "client-secret",
         DEPLOYMENT_ENV: "development",

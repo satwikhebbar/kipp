@@ -31,7 +31,7 @@ import type {
 import { resolvePlanningWeek } from "../meal-planning/week"
 import type { MealPlanningWorkflowParams } from "../meal-planning/workflow"
 import type { DecisionAnswer, DecisionsClient } from "../providers/openrouter-decisions"
-import { createClockedD1TestDb, d1Count, d1Scalar } from "./d1-test-db"
+import { createClockedD1TestDb, createTestAppDb, d1Count, d1Scalar } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 import { workflowTimeoutError } from "./fixtures/workflow-timeout"
 
@@ -509,9 +509,11 @@ function mealEvent(invokedAtMs: number, requestText = "", userId?: string): Work
 }
 
 function makeEnv(namespace: DurableObjectNamespace, d1: D1Database, overrides: Partial<Env> = {}): Env {
+  const botToken = overrides.TELEGRAM_BOT_TOKEN ?? "123:token"
+  const allowedUserId = overrides.TELEGRAM_ALLOWED_USER_ID ?? "42"
   return {
-    TELEGRAM_BOT_TOKEN: "bot:token",
-    TELEGRAM_ALLOWED_USER_ID: "42",
+    TELEGRAM_BOT_TOKEN: botToken,
+    TELEGRAM_ALLOWED_USER_ID: allowedUserId,
     LLM_API_KEY: "key",
     LLM_PROVIDER: "deepseek",
     LLM_MODEL: "deepseek-flash",
@@ -519,7 +521,8 @@ function makeEnv(namespace: DurableObjectNamespace, d1: D1Database, overrides: P
     LLM_MAX_RETRIES: "3",
     INTERACTION_ROUTER: namespace,
     MEAL_PLANNING_DB: d1,
-    TIMEZONE: TZ,
+    APP_DB:
+      overrides.APP_DB ?? createTestAppDb({ timezone: TZ, userId: allowedUserId, botId: botToken.split(":", 1)[0] }),
     LOG_LEVEL: "info",
     ...overrides,
   } as unknown as Env

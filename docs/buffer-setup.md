@@ -19,17 +19,16 @@ Reasoning is disabled for this Chat Completions function-calling path.
    fragment. Kipp uses this fixed origin even if a request has another Host.
 4. Open `/setup/buffer` through the normal authenticated Kipp setup access and
    approve `account:read`, `posts:read`, `posts:write`, and `offline_access`.
-5. If `BUFFER_SUBSTACK_CHANNEL_ID` is absent, the successful callback lists
-   available Substack channel names and IDs. Configure the single channel ID
-   manually; Kipp never chooses or switches the destination for you. Reconnect
-   to check the configured channel and its publishing permissions.
+5. If the profile has no Buffer channel, the successful callback lists
+   available Substack channel names and IDs. Configure the intended channel in
+   the protected profile; Kipp never chooses or switches the destination for
+   you. Reconnect to check the configured channel and its publishing permissions.
 
 Use `.dev.vars` for local secrets and `[vars]` in `wrangler.local.toml` for
 local text configuration. Production values and secrets belong in Cloudflare
 Dashboard, as described in [runtime configuration](production-runtime-configuration.md).
-The five new registry variables are globally optional: client credentials and
-redirect origin are required for Buffer setup; the channel ID is required for
-Notes publication. `PROMPT_NOTES_PATH` selects a writing prompt, falling back
+The Buffer OAuth variables remain optional until Buffer setup; the profile
+channel is required for Notes publication. `PROMPT_NOTES_PATH` selects a writing prompt, falling back
 to `notes-style-prompt.md` and then a provisional bundled default only when
 files are missing. Each run snapshots the prompt, model and timezone, then
 resolves and pins the Buffer destination before starting the writer. A connection
@@ -90,11 +89,11 @@ as described in publication repair below.
 Posting intent is returned as a separate structured timing proposal by the writer.
 With no posting instruction, publication defaults to the Buffer queue; prose-only revisions preserve timing.
 Queue approval delegates the next slot to Buffer. If Buffer returns its assigned
-`dueAt`, the Telegram confirmation shows it using configured `TIMEZONE`, or
+`dueAt`, the Telegram confirmation shows it using the profile timezone, or
 explicit UTC when no valid display zone is configured. Missing `dueAt` still
 confirms acceptance without guessing a time or polling.
 
-For exact schedules, an explicit IANA timezone overrides configured `TIMEZONE`.
+For exact schedules, an explicit IANA timezone overrides the profile timezone.
 Missing or ambiguous zones, conflicting instructions, DST gaps/overlaps and past
 times require clarification. Code converts a valid wall time to UTC; relative
 dates use the persisted receipt of the message that supplied the instruction.

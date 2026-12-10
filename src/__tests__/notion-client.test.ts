@@ -7,7 +7,7 @@ import {
   pageToSummary,
 } from "../integrations/notion"
 
-const ENV = { NOTION_API_KEY: "secret", NOTION_IDEAS_DATA_SOURCE_ID: "ds-1" }
+const ENV = { NOTION_API_KEY: "secret", ideasDataSourceId: "ds-1" }
 
 function ok(body: unknown) {
   return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } })

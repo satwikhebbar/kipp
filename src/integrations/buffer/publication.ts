@@ -1,5 +1,6 @@
 import { createTokenVault } from "../../core/token-vault-client"
 import type { Env } from "../../core/types"
+import { getUserProfile, telegramBotId } from "../../core/user-profile"
 import { fingerprintCommand } from "../../notes/review"
 import { isNoteTimingFuture } from "../../notes/timing"
 import {
@@ -22,6 +23,24 @@ interface PublicationRecord {
   attemptId?: string
   result?: BufferCreateResult
   reconciliationAttempted?: boolean
+}
+
+/** Confirms the reviewed owner, bot and channel still match the persisted profile. */
+async function approvedProfileMatches(env: Env, approved: ApprovedPublication): Promise<boolean> {
+  try {
+    const profile = await getUserProfile(env)
+    return Boolean(
+      profile &&
+        profile.id === approved.profileIdentity.profileId &&
+        profile.telegramUserId === approved.profileIdentity.ownerTelegramId &&
+        profile.telegramBotId === approved.profileIdentity.telegramBotId &&
+        profile.telegramUserId === env.TELEGRAM_ALLOWED_USER_ID?.trim() &&
+        profile.telegramBotId === telegramBotId(env.TELEGRAM_BOT_TOKEN) &&
+        profile.destinations.buffer?.substackChannelId === approved.command.destination.channelId,
+    )
+  } catch {
+    return false
+  }
 }
 
 /** Owns one immutable approved publication and the sole permission to dispatch its create. */
@@ -87,22 +106,27 @@ export class BufferPublicationDO implements DurableObject {
       }
       if (body.op === "retryRejected") {
         if (this.live) await this.live
-        const latest = this.read()
+        const initial = this.read()
         const authorization = notesEventSchema.safeParse(body.authorization)
-        if (!latest || !authorization.success) return new Response("Invalid Retry", { status: 400 })
+        if (!initial || !authorization.success) return new Response("Invalid Retry", { status: 400 })
         const action = authorization.data
-        const owner = latest.approved.approval
+        const owner = initial.approved.approval
         if (
           action.kind !== "notes-retry" ||
-          action.workflowId !== latest.approved.workflowId ||
-          action.fingerprint !== latest.approved.fingerprint ||
+          action.workflowId !== initial.approved.workflowId ||
+          action.fingerprint !== initial.approved.fingerprint ||
           action.userId !== owner.userId ||
           action.chatId !== owner.chatId ||
-          action.version < latest.approved.candidateVersion ||
+          action.version < initial.approved.candidateVersion ||
           action.receivedAtMs > Date.now() ||
-          action.receivedAtMs >= latest.approved.deadlineMs
+          action.receivedAtMs >= initial.approved.deadlineMs
         )
           return new Response("Invalid Retry", { status: 409 })
+        if (!(await approvedProfileMatches(this.env, initial.approved)))
+          return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
+        const latest = this.read()
+        if (!latest || latest.approved.fingerprint !== initial.approved.fingerprint)
+          return new Response("Publication changed", { status: 409 })
         // A lost RPC response replays the same authorization; it cannot grant another attempt.
         if (
           latest.retryDeliveries?.some(
@@ -237,6 +261,9 @@ export class BufferPublicationDO implements DurableObject {
       this.finish(record, { kind: "rejected", reason, repair })
     if (Date.now() >= approved.deadlineMs) return reject("review-expired", "none")
     if (!isNoteTimingFuture(approved.command.timing)) return reject("schedule-elapsed", "none")
+    const profile = await getUserProfile(this.env).catch(() => null)
+    if (!profile || !(await approvedProfileMatches(this.env, approved)))
+      return reject("destination-changed", "configuration")
     let access: Awaited<ReturnType<ReturnType<typeof createTokenVault>["acquireBufferAccess"]>>
     try {
       access = await createTokenVault(this.env).acquireBufferAccess()
@@ -248,7 +275,7 @@ export class BufferPublicationDO implements DurableObject {
     if (
       access.accountId !== destination.accountId ||
       access.connectionId !== destination.connectionId ||
-      this.env.BUFFER_SUBSTACK_CHANNEL_ID !== destination.channelId
+      profile.destinations.buffer?.substackChannelId !== destination.channelId
     )
       return reject("destination-changed", "configuration")
     try {

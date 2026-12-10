@@ -43,6 +43,9 @@ export const approvedPublicationSchema = z
     candidateVersion: z.number().int().positive(),
     fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
     command: commandSchema,
+    profileIdentity: z
+      .object({ profileId: z.string().min(1), telegramBotId: z.string().min(1), ownerTelegramId: z.string().min(1) })
+      .strict(),
     approval: z
       .object({
         userId: z.string().min(1),
@@ -64,6 +67,7 @@ export interface NotesWorkflowParams {
   requestText: string
   telegramMessageId: number
   receivedAtMs: number
+  profileIdentity: { profileId: string; telegramBotId: string; ownerTelegramId: string }
 }
 
 export const notesEventSchema = z

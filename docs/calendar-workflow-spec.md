@@ -25,9 +25,9 @@ Calendar, where the organizer can review and accept it.
 - The existing Telegram allow-list remains the sole Telegram identity boundary.
 - Every accepted request uses the single Google account connected through the
   Access-protected setup flow. Telegram cannot select or change accounts.
-- `TIMEZONE` is a shared, IANA timezone configuration used by all workflows
-  when local-time interpretation is needed. Its initial value is
-  `Asia/Kolkata`, replacing the current `UTC` example/default.
+- The IANA timezone in the shared Kipp profile is used by workflows when
+  local-time interpretation is needed. If it is unset, Calendar retains its
+  `Asia/Kolkata` default.
 
 ## Google OAuth and credential recovery
 
@@ -324,7 +324,7 @@ Calendar v1, including supported recurrence and the agent-centered planning
 boundary, is implemented. The sequence below is retained as the delivery record
 and as context for future hardening work.
 
-1. Establish configuration and OAuth foundations: shared `TIMEZONE`, Google
+1. Establish configuration and OAuth foundations: shared profile timezone, Google
    OAuth credentials/routes, provider-namespaced encrypted tokens, and the
    documented setup prerequisite.
 2. Build the Calendar client with primary-calendar event operations, silent

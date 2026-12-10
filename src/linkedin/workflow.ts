@@ -12,10 +12,11 @@ import { addReportedCostUsd, computeCost, formatCostLine } from "../core/cost"
 import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../core/feedback-session"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowParams } from "../core/types"
+import { requireUserProfile } from "../core/user-profile"
 import { waitForWorkflowEvent } from "../core/workflow-events"
 import { createGitHubClient } from "../integrations/github"
 import { createLinkedInClient, getLinkedInToken, LinkedInError } from "../integrations/linkedin"
-import { createNotionClient } from "../integrations/notion"
+import { createProfileNotionClient } from "../integrations/notion"
 import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integrations/telegram"
 import { createToolProvider } from "../providers"
 import { resolveOpenRouterModel } from "../providers/routing"
@@ -205,6 +206,15 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 
   private async _run(event: WorkflowEvent<WorkflowParams>, step: WorkflowStep): Promise<PipelineWorkflowOutcome> {
     const { pageId, ideaId } = event.payload
+    const boundProfile = await requireUserProfile(this.env)
+    const identity = event.payload.identity
+    if (
+      !identity ||
+      identity.profileId !== boundProfile.id ||
+      identity.telegramBotId !== boundProfile.telegramBotId ||
+      identity.ownerTelegramId !== boundProfile.telegramUserId
+    )
+      throw new Error("This LinkedIn workflow is not bound to the current Kipp profile. Start a fresh authorized run.")
     let turn = createConversationTurn()
     const feedbackDeadlineMs = resolveFeedbackDeadline(event.timestamp.getTime(), this.env.WAIT_FOR_FEEDBACK_HOURS)
 
@@ -236,6 +246,18 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       return step.do(name, wrapped as any) as Promise<T>
     }
 
+    if (!boundProfile.destinations.linkedin?.authorUrn) {
+      await stepDo("linkedin-profile-setup-needed", async () => {
+        const chatId = event.payload.chatId ?? boundProfile.telegramUserId
+        await createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
+          chatId,
+          "LinkedIn publishing is not configured in the Kipp profile. Ask the operator to add the LinkedIn author URN, then start a fresh review.",
+        )
+      })
+      return { outcome: "not-configured" }
+    }
+    const reviewedAuthorUrn = boundProfile.destinations.linkedin.authorUrn
+
     const state = await stepDo("generate", async () => {
       const provider = createToolProvider(
         this.env.OPENROUTER_API_KEY,
@@ -246,7 +268,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       const model = resolveOpenRouterModel(this.env.LLM_PROVIDER, this.env.LLM_MODEL)
 
       const client = createGitHubClient(this.env)
-      const manager = createIdeaManager(createNotionClient(this.env))
+      const manager = createIdeaManager(await createProfileNotionClient(this.env))
 
       const stylePaths = [this.env.PROMPT_STYLE_PATH, "style-prompt.md"].filter(Boolean) as string[]
       const promptResolution = await resolvePrompt(client, stylePaths, DEFAULT_STYLE_PROMPT)
@@ -287,7 +309,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       const cost = computeCost(usage, model)
       const costLine = formatCostLine(cost)
 
-      const chatId = idea.correlation?.telegramChatId ?? this.env.TELEGRAM_ALLOWED_USER_ID
+      const chatId = idea.correlation?.telegramChatId ?? boundProfile.telegramUserId
       if (!chatId)
         console.log(
           new Date().toISOString(),
@@ -327,7 +349,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
         const messageId = await sendDraftReview(
           tg,
           state.chatId,
-          `Draft for idea #${ideaId}`,
+          `Draft for idea #${ideaId} · LinkedIn ${reviewedAuthorUrn}`,
           state.draft,
           state.post,
           state.costLine,
@@ -351,7 +373,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 
     const expireFeedback = async (round: number): Promise<PipelineWorkflowOutcome> => {
       await stepDo(`timeout-${round}`, async () => {
-        const manager = createIdeaManager(createNotionClient(this.env))
+        const manager = createIdeaManager(await createProfileNotionClient(this.env))
         await manager.updateIdea(pageId, { status: "awaiting-feedback-expired" })
       })
       return { outcome: "feedback-expired" }
@@ -393,6 +415,33 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
         },
       })
       if (reply.type === "timeout") return expireFeedback(round)
+      const eventUserId = Number((reply.payload as { userId?: number } | undefined)?.userId)
+      if (String(eventUserId) !== identity.ownerTelegramId) {
+        if (state.chatId && this.env.TELEGRAM_BOT_TOKEN)
+          await stepDo(`linkedin-unauthorized-review-${round}`, () =>
+            createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
+              state.chatId,
+              "Only the configured profile owner can act on this LinkedIn review.",
+            ),
+          )
+        continue
+      }
+      const currentReviewProfile = await stepDo(`linkedin-review-profile-${round}`, () => requireUserProfile(this.env))
+      if (
+        currentReviewProfile.id !== identity.profileId ||
+        currentReviewProfile.telegramBotId !== identity.telegramBotId ||
+        currentReviewProfile.telegramUserId !== identity.ownerTelegramId ||
+        currentReviewProfile.destinations.linkedin?.authorUrn !== boundProfile.destinations.linkedin?.authorUrn
+      ) {
+        if (state.chatId && this.env.TELEGRAM_BOT_TOKEN)
+          await stepDo(`linkedin-profile-changed-${round}`, () =>
+            createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
+              state.chatId,
+              "The LinkedIn destination or owner changed after this review. Start a fresh review before approving.",
+            ),
+          )
+        return { outcome: "not-configured" }
+      }
 
       if (text !== "__approve__" && revisionCount >= MAX_FEEDBACK_ROUNDS) {
         if (state.chatId && this.env.TELEGRAM_BOT_TOKEN) {
@@ -453,14 +502,24 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
         }
 
         for (let attempt = 0; attempt < MAX_LINKEDIN_PUBLISH_ATTEMPTS; attempt++) {
-          let publication: { kind: "ok"; urn: string } | { kind: "needs-auth" }
+          let publication: { kind: "ok"; urn: string } | { kind: "needs-auth" } | { kind: "configuration-changed" }
           try {
             publication = await stepDo(`linkedin-publish-${round}-${attempt}`, async () => {
               const publishToken = await getLinkedInToken(this.env)
-              if (!publishToken || !this.env.LINKEDIN_AUTHOR_URN) return { kind: "needs-auth" as const }
+              const current = await requireUserProfile(this.env).catch(() => null)
+              if (!current) return { kind: "configuration-changed" as const }
+              const authorUrn = current.destinations.linkedin?.authorUrn
+              if (
+                current.id !== identity.profileId ||
+                current.telegramUserId !== identity.ownerTelegramId ||
+                current.telegramBotId !== identity.telegramBotId ||
+                authorUrn !== boundProfile.destinations.linkedin?.authorUrn
+              )
+                return { kind: "configuration-changed" as const }
+              if (!publishToken || !authorUrn) return { kind: "needs-auth" as const }
               try {
                 const li = createLinkedInClient(publishToken)
-                const created = await li.createDraftPost(this.env.LINKEDIN_AUTHOR_URN, currentPost)
+                const created = await li.createDraftPost(authorUrn, currentPost)
                 return { kind: "ok" as const, urn: created.urn }
               } catch (err) {
                 if (err instanceof LinkedInError && err.status === LINKEDIN_UNAUTHORIZED_STATUS) {
@@ -480,6 +539,17 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
             return { outcome: "publish-failed" }
           }
 
+          if (publication.kind === "configuration-changed") {
+            if (state.chatId && this.env.TELEGRAM_BOT_TOKEN)
+              await stepDo("linkedin-profile-change-notice", () =>
+                createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
+                  state.chatId,
+                  "The LinkedIn destination changed after this review. Nothing was posted; start a fresh review.",
+                ),
+              )
+            return { outcome: "not-configured" }
+          }
+
           if (publication.kind === "ok") {
             logRuntime(this.env, {
               workflow: event.instanceId,
@@ -489,7 +559,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
             })
 
             await stepDo("archive", async () => {
-              const manager = createIdeaManager(createNotionClient(this.env))
+              const manager = createIdeaManager(await createProfileNotionClient(this.env))
               await manager.updateIdea(pageId, { status: "finalized" })
             })
             if (state.chatId && this.env.TELEGRAM_BOT_TOKEN) {
@@ -617,7 +687,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
           const messageId = await sendDraftReview(
             tg,
             state.chatId,
-            `Revised draft for idea #${ideaId}`,
+            `Revised draft for idea #${ideaId} · LinkedIn ${reviewedAuthorUrn}`,
             currentDraft,
             currentPost,
             revised.costLine,

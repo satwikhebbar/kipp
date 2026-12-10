@@ -3,7 +3,8 @@ import { deterministicWorkflowId, startDeterministicWorkflow, startEditWorkflow 
 import { createIdeaIngest } from "../core/idea-ingest"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { CALENDAR_INVITE_CALLBACK_PREFIX, calendarInviteEventType, type Env, INTERACTION_KIND } from "../core/types"
-import { createNotionClient, NotionError } from "../integrations/notion"
+import { requireUserProfile } from "../core/user-profile"
+import { createProfileNotionClient, NotionError } from "../integrations/notion"
 import { createTelegramClient, TELEGRAM_NOTIFY_TIMEOUT_MS } from "../integrations/telegram"
 import { createIdeaManager, parseIdeaId } from "../linkedin/ideas/manager"
 import {
@@ -259,6 +260,7 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
         )
         return new Response("OK")
       }
+      const profile = await requireUserProfile(env)
       const params: NotesWorkflowParams = {
         chatId: String(msg.chat.id),
         userId: String(msg.from.id),
@@ -266,6 +268,11 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
         firstUrl: firstNoteUrl(msg.text ?? "", msg.entities),
         telegramMessageId: msg.message_id,
         receivedAtMs: Date.now(),
+        profileIdentity: {
+          profileId: profile.id,
+          telegramBotId: profile.telegramBotId,
+          ownerTelegramId: profile.telegramUserId,
+        },
       }
       try {
         await startEditWorkflow(env.NOTES_WORKFLOW, `note:${msg.chat.id}:${msg.message_id}`, params)
@@ -282,7 +289,8 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
         await tg.sendMessage(msg.chat.id, "Idea id must be a positive whole number.")
         return new Response("OK")
       }
-      const manager = createIdeaManager(createNotionClient(env))
+      const profile = await requireUserProfile(env)
+      const manager = createIdeaManager(await createProfileNotionClient(env))
       const idea = requestedId ? await manager.getIdeaByIdeaId(requestedId) : await manager.getNextIdea()
       if (!idea) {
         await tg.sendMessage(
@@ -296,7 +304,16 @@ async function handleMessage(msg: TelegramMessage, env: Env, setupOrigin: string
         return new Response("OK")
       }
       const ingest = createIdeaIngest(env)
-      const result = await ingest.start({ pageId: idea.pageId, ideaId: idea.id, source: idea.source })
+      const result = await ingest.start({
+        pageId: idea.pageId,
+        ideaId: idea.id,
+        source: idea.source,
+        identity: {
+          profileId: profile.id,
+          telegramBotId: profile.telegramBotId,
+          ownerTelegramId: profile.telegramUserId,
+        },
+      })
       const verb = result.alreadyStarted ? "Workflow already running" : "Started workflow"
       const label =
         idea.title ??
