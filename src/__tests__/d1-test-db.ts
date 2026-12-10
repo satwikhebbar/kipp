@@ -15,6 +15,7 @@ class D1BoundStatement {
     readonly sql: string,
     readonly params: Array<string | number | null>,
     private readonly beforeExecute?: (sql: string) => void,
+    private readonly afterRead?: (sql: string) => void,
   ) {}
 
   run(): D1ResultLike {
@@ -25,6 +26,7 @@ class D1BoundStatement {
   first(): Record<string, unknown> | null {
     this.beforeExecute?.(this.sql)
     const row = this.db.prepare(this.sql).get(...this.params) as Record<string, unknown> | undefined
+    this.afterRead?.(this.sql)
     return row ?? null
   }
 
@@ -44,12 +46,16 @@ function executeD1(db: DatabaseSync, sql: string, params: Array<string | number 
 }
 
 /** Minimal D1Database adapter over `node:sqlite`; `batch` runs in one transaction. */
-function createD1Adapter(db: DatabaseSync, beforeExecute?: (sql: string) => void): D1Database {
+function createD1Adapter(
+  db: DatabaseSync,
+  beforeExecute?: (sql: string) => void,
+  afterRead?: (sql: string) => void,
+): D1Database {
   return {
     prepare(sql: string) {
       return {
         bind(...params: Array<string | number | null>) {
-          return new D1BoundStatement(db, sql, params, beforeExecute)
+          return new D1BoundStatement(db, sql, params, beforeExecute, afterRead)
         },
       }
     },
@@ -86,13 +92,16 @@ export function createD1TestDb(
 }
 
 /** Creates an in-memory D1 adapter by applying migrations from another directory. */
-export function createD1TestDbFromDirectory(migrationsDir: string): { db: DatabaseSync; d1: D1Database } {
+export function createD1TestDbFromDirectory(
+  migrationsDir: string,
+  afterRead?: (sql: string) => void,
+): { db: DatabaseSync; d1: D1Database } {
   const db = new DatabaseSync(":memory:")
   for (const migration of readdirSync(migrationsDir)
     .filter((name) => name.endsWith(".sql"))
     .sort())
     db.exec(readFileSync(join(migrationsDir, migration), "utf8"))
-  return { db, d1: createD1Adapter(db) }
+  return { db, d1: createD1Adapter(db, undefined, afterRead) }
 }
 
 export function createTestAppDb(
@@ -104,9 +113,15 @@ export function createTestAppDb(
     channelId?: string
     rssUrl?: string
     dataSourceId?: string
+    afterProfileRead?: (db: DatabaseSync) => void
   } = {},
 ): D1Database {
-  const { db, d1 } = createD1TestDbFromDirectory("app-migrations")
+  let db: DatabaseSync
+  const result = createD1TestDbFromDirectory("app-migrations", (sql) => {
+    if (sql.includes("SELECT * FROM user_profile")) options.afterProfileRead?.(db)
+  })
+  db = result.db
+  const { d1 } = result
   const now = Date.now()
   db.prepare(`INSERT INTO user_profile (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
     VALUES ('primary', ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(
