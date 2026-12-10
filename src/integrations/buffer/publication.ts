@@ -123,15 +123,6 @@ export class BufferPublicationDO implements DurableObject {
         )
           return new Response("Invalid Retry", { status: 409 })
         const profileMatches = await approvedProfileMatches(this.env, initial.approved)
-        if (profileMatches === null)
-          return Response.json({
-            kind: "rejected",
-            reason: "profile-unavailable",
-            repair: "configuration",
-            ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
-          })
-        if (!profileMatches)
-          return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
         const latest = this.read()
         if (!latest || latest.approved.fingerprint !== initial.approved.fingerprint)
           return new Response("Publication changed", { status: 409 })
@@ -142,6 +133,15 @@ export class BufferPublicationDO implements DurableObject {
           )
         )
           return Response.json(await this.joinSubmit())
+        if (profileMatches === null)
+          return Response.json({
+            kind: "rejected",
+            reason: "profile-unavailable",
+            repair: "configuration",
+            ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
+          })
+        if (!profileMatches)
+          return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
         if (
           latest.phase !== "finished" ||
           latest.result?.kind !== "rejected" ||

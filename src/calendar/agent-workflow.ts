@@ -1062,7 +1062,7 @@ export async function runCalendarEditWorkflow(
     router.editContext<CalendarEditContext>(edit.sessionId, edit.userId),
   )
   const context = loaded.context
-  if (!context || !loaded.resourceId) {
+  if (!context || !loaded.resourceId || !context.timeZone) {
     await notify(env, step, event.payload.chatId, CALENDAR_EDIT_EXPIRED, "edit-expired")
     return
   }
