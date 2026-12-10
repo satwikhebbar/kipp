@@ -1567,6 +1567,7 @@ describe("agent-centered Calendar Telegram integration", () => {
 
 describe("Cloudflare Workflows runtime contracts", () => {
   it.each([
+    "reviewed-timezone-change",
     "calendar-agent-save-edit-context-0",
     "calendar-agent-confirmation-0-notify",
     "calendar-agent-confirmation-0-register",
@@ -1589,29 +1590,49 @@ describe("Cloudflare Workflows runtime contracts", () => {
       build(options: unknown): Promise<{ outputFiles: { text: string }[] }>
     }
     const oauth = scenario === "oauth-recovery"
+    const timezoneChange = scenario === "reviewed-timezone-change"
     const checkpointLost = scenario.startsWith("uncheckpointed-")
-    const generationOnly = oauth || scenario === "uncheckpointed-create" || scenario === "uncheckpointed-confirmation"
-    const boundary =
-      scenario === "uncheckpointed-confirmation"
+    const generationOnly =
+      oauth || timezoneChange || scenario === "uncheckpointed-create" || scenario === "uncheckpointed-confirmation"
+    const boundary = timezoneChange
+      ? null
+      : scenario === "uncheckpointed-confirmation"
         ? "calendar-agent-confirmation-0-notify"
         : checkpointLost
           ? `calendar-agent-${generationOnly ? "create" : "update"}-0`
           : oauth
             ? "calendar-agent-edit-context-1"
             : scenario
-    const candidate = {
-      kind: "one_off",
-      proposal: {
-        title: "Runtime recovery probe",
-        localDate: new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10),
-        startTime: "19:00",
-        durationMinutes: 30,
-        dateIsExplicit: true,
-        timeIsExplicit: true,
-        classification: "ordinary",
-        needsClarification: false,
-      },
-    }
+    const candidate = timezoneChange
+      ? {
+          kind: "recurring",
+          proposal: {
+            title: "Runtime recovery probe",
+            firstDate: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
+            startTime: "19:00",
+            durationMinutes: 30,
+            dateIsExplicit: true,
+            timeIsExplicit: true,
+            classification: "ordinary",
+            recurrence: { cadence: "weekly", weekdays: { mode: "first_date_weekday" } },
+            recurrenceIsExplicit: true,
+            needsClarification: false,
+            end: { mode: "count", occurrences: 3 },
+          },
+        }
+      : {
+          kind: "one_off",
+          proposal: {
+            title: "Runtime recovery probe",
+            localDate: new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10),
+            startTime: "19:00",
+            durationMinutes: 30,
+            dateIsExplicit: true,
+            timeIsExplicit: true,
+            classification: "ordinary",
+            needsClarification: false,
+          },
+        }
     const providerBodies: unknown[] = []
     const mutations: Array<{ operation: string; body: Record<string, unknown> }> = []
     const savedEvents = new Map<string, Record<string, unknown>>()
@@ -1683,6 +1704,10 @@ describe("Cloudflare Workflows runtime contracts", () => {
             return Response.json({ok:true});
           }
           await env.CALENDAR_WORKFLOW.create({id,params:{chatId:"chat",telegramMessageId:1,requestText:"Create recovery probe",setupOrigin:"https://kipp.example",probeBoundary:${JSON.stringify(generationOnly ? boundary : null)}}});
+          return Response.json({ok:true});
+        }
+        if (url.pathname === "/reply") {
+          await (await env.CALENDAR_WORKFLOW.get(id)).sendEvent({type:"telegram-reply",payload:{text:"Confirm the weekly review",userId:42}});
           return Response.json({ok:true});
         }
         if (url.pathname === "/edit") {
@@ -1782,6 +1807,21 @@ describe("Cloudflare Workflows runtime contracts", () => {
           const last = body.messages.at(-1)
           const evaluated = last?.role === "tool" && last.name === "evaluate_calendar_candidate"
           const planId = evaluated ? toolResult(body.messages, "evaluate_calendar_candidate").planId : undefined
+          if (timezoneChange && providerBodies.length === 2)
+            return Response.json({
+              toolCalls: [
+                {
+                  id: String(providerBodies.length),
+                  name: "needs_user_input",
+                  input: {
+                    message: "Please confirm the recurring review.",
+                    reasonCodes: ["missing_or_invalid_time"],
+                    interaction: { kind: "reply" },
+                  },
+                },
+              ],
+              usage: {},
+            })
           return Response.json({
             toolCalls: [
               {
@@ -1839,6 +1879,35 @@ describe("Cloudflare Workflows runtime contracts", () => {
     const id = generationOnly ? "generation" : "edit-recovery"
     try {
       expect((await runtime.dispatchFetch("http://probe/generate")).ok).toBe(true)
+      if (timezoneChange) {
+        await waitFor(async () =>
+          notifications.some((message) => message.text.includes("Please confirm the recurring review")),
+        )
+        expect(savedEvents.size).toBe(0)
+        await runtime.dispatchFetch("http://probe/pause?id=generation")
+        await waitFor(async () => (await status("generation")) === "paused")
+        await runtime.dispose()
+        runtime = new Miniflare(options)
+        await seedApplicationProfile()
+        const db = await (runtime as unknown as { getD1Database(name: string): Promise<D1Database> }).getD1Database(
+          "APP_DB",
+        )
+        await db
+          .prepare("UPDATE user_profile SET timezone = 'America/Los_Angeles' WHERE singleton_key = 'primary'")
+          .run()
+        expect(await status("generation")).toBe("paused")
+        await runtime.dispatchFetch("http://probe/resume?id=generation")
+        await waitFor(async () => entries.filter((entry) => entry === "generation").length === 2)
+        await runtime.dispatchFetch("http://probe/reply?id=generation")
+        await waitFor(async () => savedEvents.size === 1)
+        expect(savedEvents.size).toBe(1)
+        expect([...savedEvents.values()][0]).toMatchObject({
+          start: { timeZone: "Asia/Kolkata" },
+          recurrence: [expect.stringContaining("COUNT=3")],
+        })
+        expect(providerBodies.length).toBeGreaterThanOrEqual(4)
+        return
+      }
       if (oauth) {
         await waitFor(async () => notifications.some((m) => m.text.includes("Reconnect, then tap Retry")))
         expect(savedEvents.size).toBe(0)
