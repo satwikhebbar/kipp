@@ -806,6 +806,23 @@ describe("agent-centered meal-planning Telegram integration", () => {
     expect(mockGenerate).not.toHaveBeenCalled()
   })
 
+  it("sends profile setup guidance when the timezone checkpoint replays an unconfigured outcome", async () => {
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") return { configured: false }
+      return fn()
+    })
+
+    await startedWorkflowRun(wf, env, step).run
+
+    await waitForMessageText(network, "Kipp profile setup is incomplete")
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
   it("rethrows workflow interruptions from the checkpointed timezone profile read", async () => {
     const { env, db, network } = runtimeEnv({})
     const wf = mealWorkflowBinding()
