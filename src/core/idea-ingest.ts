@@ -1,7 +1,7 @@
 import { createProfileNotionClient } from "../integrations/notion"
 import { createIdeaManager, type IdeaInput } from "../linkedin/ideas/manager"
 import type { Env, Source } from "./types"
-import { requireUserProfile } from "./user-profile"
+import { ProfileConfigurationError, requireUserProfile } from "./user-profile"
 
 const RECORD_KEY = "record"
 
@@ -69,13 +69,17 @@ export class IdeaIngestDO implements DurableObject {
   }
 
   private async ingest(body: Record<string, unknown>): Promise<Response> {
-    const { key, idea, startWorkflow } = body as {
+    const { key, idea, startWorkflow, sourceDataSourceId } = body as {
       key: string
       idea: IdeaInput
       startWorkflow?: boolean
+      sourceDataSourceId: string
     }
     if (!key || !idea?.body) return new Response("invalid ingest", { status: 400 })
 
+    const profile = await requireUserProfile(this.env)
+    if (profile.sources.notion?.ideasDataSourceId !== sourceDataSourceId)
+      return new Response("Notion source changed; retry against the current profile", { status: 409 })
     const manager = createIdeaManager(await createProfileNotionClient(this.env))
     // Serialize read-create-persist so concurrent ingest:{key} requests cannot
     // both see an empty record and create duplicate Notion pages. createIdea
@@ -196,12 +200,15 @@ export function createIdeaIngest(env: Env): {
   start(input: { pageId: string; ideaId: string; source: Source; identity: ProfileIdentity }): Promise<StartResult>
 } {
   async function ingest(input: { key: string; idea: IdeaInput; startWorkflow?: boolean }): Promise<IngestResult> {
-    const id = env.IDEA_INGEST.idFromName(`ingest:${input.key}`)
+    const profile = await requireUserProfile(env)
+    const sourceId = profile.sources.notion?.ideasDataSourceId
+    if (!sourceId) throw new ProfileConfigurationError("Notion ideas source is not configured in the Kipp profile.")
+    const id = env.IDEA_INGEST.idFromName(`ingest:${sourceId}:${input.key}`)
     const stub = env.IDEA_INGEST.get(id)
     // The DO stub.fetch URL host is unused; only the pathname routes inside the object.
     const res = await stub.fetch("http://ingest/ingest", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify({ ...input, sourceDataSourceId: sourceId }),
     })
     if (!res.ok) throw new Error(`IdeaIngest ingest failed (HTTP ${res.status})`)
     return (await res.json()) as IngestResult

@@ -105,10 +105,12 @@ export async function runAgentCenteredCalendarWorkflow(
   editContext?: CalendarEditContext,
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
-  const timeZone = (await step.do(
-    "calendar-agent-time-zone",
-    async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
-  )) as string
+  const timeZone = editContext
+    ? editContext.timeZone
+    : ((await step.do(
+        "calendar-agent-time-zone",
+        async () => (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
+      )) as string)
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
     async () => Date.now() + CALENDAR_INTERACTION_TTL_MS,
@@ -644,6 +646,7 @@ export async function runAgentCenteredCalendarWorkflow(
         responseTurn,
         meeting,
         [...emailMarkers],
+        timeZone,
       )
       return
     } catch (error) {
@@ -941,6 +944,8 @@ export interface CalendarEditContext {
   /** Original identity is retained so edits update the exact managed event. */
   original: Omit<CalendarWorkflowParams, "edit">
   resourceId: string
+  /** Timezone used to interpret the reviewed plan; profile changes apply to new requests only. */
+  timeZone: string
 }
 
 const CALENDAR_EDIT_EXPIRED =
@@ -960,6 +965,7 @@ async function confirmPlanForEditing(
   responseTurn = createConversationTurn(),
   meeting?: Extract<MeetingConfirmation, { kind: "verified" }>,
   emailMarkers?: Array<[string, string]>,
+  timeZone = CALENDAR_TIMEZONE_DEFAULT,
 ): Promise<void> {
   const router = createInteractionRouter(env.INTERACTION_ROUTER, event.payload.chatId)
   const prepared = await step.do(`calendar-agent-edit-context-${turn}`, async () => ({
@@ -980,6 +986,7 @@ async function confirmPlanForEditing(
         messages,
         original,
         resourceId,
+        timeZone,
         ...(meeting ? { attendees: meeting.attendees } : {}),
         ...(emailMarkers?.length ? { emailMarkers } : {}),
       } satisfies CalendarEditContext,

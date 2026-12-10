@@ -1,5 +1,5 @@
 import type { Env, Idea, IdeaStatus, IdeaSummary, Source } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { isTransientHttpStatus } from "../runtime/http"
 
 const NOTION_API = "https://api.notion.com"
@@ -196,7 +196,9 @@ export async function createProfileNotionClient(env: Env): Promise<NotionClient>
   const profile = await requireUserProfile(env)
   const dataSourceId = profile.sources.notion?.ideasDataSourceId
   if (!dataSourceId)
-    throw new Error("Kipp profile is missing the Notion Ideas data source. Ask the operator to configure it.")
+    throw new ProfileConfigurationError(
+      "Kipp profile is missing the Notion Ideas data source. Ask the operator to configure it.",
+    )
   return createNotionClient({ ...env, ideasDataSourceId: dataSourceId })
 }
 

@@ -438,7 +438,7 @@ Idea 2`
       env as never,
     )
     expect(res.status).toBe(200)
-    const stub = env.ingestFetches.get("ingest:tg:100:5")
+    const stub = env.ingestFetches.get("ingest:ds-1:tg:100:5")
     if (!stub) throw new Error("expected Telegram ingest")
     expect(stub).toHaveBeenCalledTimes(1)
     const reqBody = JSON.parse(stub.mock.calls[0][1].body)
@@ -990,7 +990,7 @@ Idea 2`
     })
 
     const env = mockEnv() as unknown as ReturnType<typeof mockEnv>
-    env.ingestFetches.set("ingest:tg:100:13", vi.fn().mockResolvedValue(new Response("boom", { status: 500 })))
+    env.ingestFetches.set("ingest:ds-1:tg:100:13", vi.fn().mockResolvedValue(new Response("boom", { status: 500 })))
 
     const body = JSON.stringify({
       update_id: 9,

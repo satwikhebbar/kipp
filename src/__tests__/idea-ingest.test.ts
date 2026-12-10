@@ -156,10 +156,11 @@ function makeHarness() {
   }
 
   function ingest(key: string, body: string, startWorkflow?: boolean) {
-    return doFetch(`ingest:${key}`, "http://ingest/ingest", {
+    return doFetch(`ingest:${NOTION_DS}:${key}`, "http://ingest/ingest", {
       method: "POST",
       body: JSON.stringify({
         key,
+        sourceDataSourceId: NOTION_DS,
         idea: { status: "raw", source: "telegram", body, chatId: "100" },
         startWorkflow,
       }),

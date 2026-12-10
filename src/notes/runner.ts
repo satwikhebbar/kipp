@@ -196,8 +196,7 @@ export async function runNotesWorkflow(
       if (
         currentProfile.id !== profileAtStart.id ||
         currentProfile.telegramBotId !== profileAtStart.telegramBotId ||
-        currentProfile.telegramUserId !== profileAtStart.telegramUserId ||
-        currentProfile.destinations.buffer?.substackChannelId !== profileAtStart.destinations.buffer?.substackChannelId
+        currentProfile.telegramUserId !== profileAtStart.telegramUserId
       ) {
         turn = createConversationTurn()
         await notify(
@@ -413,7 +412,7 @@ export async function runNotesWorkflow(
         currentProfile.id !== profileAtStart.id ||
         currentProfile.telegramBotId !== profileAtStart.telegramBotId ||
         currentProfile.telegramUserId !== profileAtStart.telegramUserId ||
-        currentProfile.destinations.buffer?.substackChannelId !== profileAtStart.destinations.buffer?.substackChannelId
+        currentProfile.destinations.buffer?.substackChannelId !== destination.channelId
       ) {
         turn = createConversationTurn()
         await notify(
