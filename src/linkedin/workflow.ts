@@ -246,7 +246,16 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       return step.do(name, wrapped as any) as Promise<T>
     }
 
-    if (!boundProfile.destinations.linkedin?.authorUrn) {
+    const reviewedProfile = await stepDo("linkedin-review-profile-snapshot", async () => {
+      const profile = await requireUserProfile(this.env)
+      return {
+        id: profile.id,
+        telegramBotId: profile.telegramBotId,
+        telegramUserId: profile.telegramUserId,
+        authorUrn: profile.destinations.linkedin?.authorUrn ?? null,
+      }
+    })
+    if (!reviewedProfile.authorUrn) {
       await stepDo("linkedin-profile-setup-needed", async () => {
         const chatId = event.payload.chatId ?? boundProfile.telegramUserId
         await createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
@@ -256,7 +265,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
       })
       return { outcome: "not-configured" }
     }
-    const reviewedAuthorUrn = boundProfile.destinations.linkedin.authorUrn
+    const reviewedAuthorUrn = reviewedProfile.authorUrn
 
     const state = await stepDo("generate", async () => {
       const provider = createToolProvider(
@@ -326,6 +335,10 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
         costReportedUsd: usage.reportedCostUsd,
         costLine,
         model,
+        reviewedProfileId: reviewedProfile.id,
+        reviewedTelegramBotId: reviewedProfile.telegramBotId,
+        reviewedOwnerTelegramId: reviewedProfile.telegramUserId,
+        reviewedAuthorUrn,
       })
       logRuntime(this.env, {
         workflow: event.instanceId,
@@ -431,7 +444,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
         currentReviewProfile.id !== identity.profileId ||
         currentReviewProfile.telegramBotId !== identity.telegramBotId ||
         currentReviewProfile.telegramUserId !== identity.ownerTelegramId ||
-        currentReviewProfile.destinations.linkedin?.authorUrn !== boundProfile.destinations.linkedin?.authorUrn
+        currentReviewProfile.destinations.linkedin?.authorUrn !== state.reviewedAuthorUrn
       ) {
         if (state.chatId && this.env.TELEGRAM_BOT_TOKEN)
           await stepDo(`linkedin-profile-changed-${round}`, () =>
@@ -505,21 +518,21 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
           let publication: { kind: "ok"; urn: string } | { kind: "needs-auth" } | { kind: "configuration-changed" }
           try {
             publication = await stepDo(`linkedin-publish-${round}-${attempt}`, async () => {
-              const publishToken = await getLinkedInToken(this.env)
               const current = await requireUserProfile(this.env).catch(() => null)
               if (!current) return { kind: "configuration-changed" as const }
               const authorUrn = current.destinations.linkedin?.authorUrn
               if (
-                current.id !== identity.profileId ||
-                current.telegramUserId !== identity.ownerTelegramId ||
-                current.telegramBotId !== identity.telegramBotId ||
-                authorUrn !== boundProfile.destinations.linkedin?.authorUrn
+                current.id !== state.reviewedProfileId ||
+                current.telegramUserId !== state.reviewedOwnerTelegramId ||
+                current.telegramBotId !== state.reviewedTelegramBotId ||
+                authorUrn !== state.reviewedAuthorUrn
               )
                 return { kind: "configuration-changed" as const }
+              const publishToken = await getLinkedInToken(this.env)
               if (!publishToken || !authorUrn) return { kind: "needs-auth" as const }
               try {
                 const li = createLinkedInClient(publishToken)
-                const created = await li.createDraftPost(authorUrn, currentPost)
+                const created = await li.createDraftPost(state.reviewedAuthorUrn, currentPost)
                 return { kind: "ok" as const, urn: created.urn }
               } catch (err) {
                 if (err instanceof LinkedInError && err.status === LINKEDIN_UNAUTHORIZED_STATUS) {
