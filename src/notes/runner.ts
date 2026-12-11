@@ -15,6 +15,7 @@ import { createTokenVault } from "../core/token-vault-client"
 import { type Env, INTERACTION_KIND } from "../core/types"
 import {
   hasCompleteUserProfileIdentity,
+  ProfileConfigurationError,
   requireMatchingUserProfile,
   requireUserProfile,
   userProfileMatches,
@@ -34,6 +35,18 @@ import type { ApprovedPublication, BufferCreateCommand, BufferDestination, Notes
 
 const DEFAULT_LLM_RETRIES = 3
 const MAX_WRITING_SESSIONS = 5
+
+/** Converts only expected profile setup failures to replay-safe workflow data. */
+async function withProfileConfiguration<T>(
+  load: () => Promise<T>,
+): Promise<{ configured: true; value: T } | { configured: false }> {
+  try {
+    return { configured: true, value: await load() }
+  } catch (error) {
+    if (error instanceof ProfileConfigurationError) return { configured: false }
+    throw error
+  }
+}
 
 export { NOTES_UNKNOWN_MESSAGE } from "./publication"
 
@@ -71,7 +84,17 @@ export async function runNotesWorkflow(
     p.userId !== env.TELEGRAM_ALLOWED_USER_ID.trim()
   )
     return
-  const profileAtStart = await checkpoint("notes-profile-identity", () => requireUserProfile(env))
+  const initialProfile = await checkpoint("notes-profile-identity", () =>
+    withProfileConfiguration(() => requireUserProfile(env)),
+  )
+  if (!initialProfile.configured) {
+    await notify(
+      "notes-profile-setup-needed",
+      "Kipp profile setup is incomplete. Ask the operator to configure the profile, then send /note again.",
+    )
+    return
+  }
+  const profileAtStart = initialProfile.value
   if (
     !hasCompleteUserProfileIdentity(p.profileIdentity) ||
     !userProfileMatches(profileAtStart, {
@@ -198,14 +221,16 @@ export async function runNotesWorkflow(
         deadlineMs: snapshot.deadlineMs,
         actions: { [resume.interactionId]: INTERACTION_KIND.NOTES_CONTINUE },
       })
-      const currentProfile = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
-        requireMatchingUserProfile(env, {
-          profileId: profileAtStart.id,
-          telegramBotId: profileAtStart.telegramBotId,
-          ownerTelegramId: profileAtStart.telegramUserId,
-        }),
+      const profileCheck = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
+        withProfileConfiguration(() =>
+          requireMatchingUserProfile(env, {
+            profileId: profileAtStart.id,
+            telegramBotId: profileAtStart.telegramBotId,
+            ownerTelegramId: profileAtStart.telegramUserId,
+          }),
+        ),
       )
-      if (!currentProfile) {
+      if (!profileCheck.configured || !profileCheck.value) {
         turn = createConversationTurn()
         await notify(
           `notes-profile-changed-${version}`,
@@ -413,15 +438,17 @@ export async function runNotesWorkflow(
         actions: actionMap,
         deadlineMs: snapshot.deadlineMs,
       })
-      const currentProfile = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
-        requireMatchingUserProfile(env, {
-          profileId: profileAtStart.id,
-          telegramBotId: profileAtStart.telegramBotId,
-          ownerTelegramId: profileAtStart.telegramUserId,
-          bufferChannelId: destination.channelId,
-        }),
+      const profileCheck = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
+        withProfileConfiguration(() =>
+          requireMatchingUserProfile(env, {
+            profileId: profileAtStart.id,
+            telegramBotId: profileAtStart.telegramBotId,
+            ownerTelegramId: profileAtStart.telegramUserId,
+            bufferChannelId: destination.channelId,
+          }),
+        ),
       )
-      if (!currentProfile) {
+      if (!profileCheck.configured || !profileCheck.value) {
         turn = createConversationTurn()
         await notify(
           `notes-profile-changed-${version}`,

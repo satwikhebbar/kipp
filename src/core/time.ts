@@ -1,8 +1,9 @@
-import { DateTime, IANAZone } from "luxon"
+import { DateTime, FixedOffsetZone, IANAZone, type Zone } from "luxon"
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
 const IANA_IDENTIFIER_PATTERN = /^[A-Za-z][A-Za-z0-9_+./-]*$/
+const UTC_OFFSET_PATTERN = /^([+-])(\d{2}):(\d{2})$/
 const ISO_DATE_LENGTH = 10
 const LOCAL_TIME_LENGTH = 5
 
@@ -12,9 +13,24 @@ export type LocalDateTimeResolution =
   | { kind: "nonexistent" }
   | { kind: "invalid"; field: "date" | "time" | "timeZone" }
 
-/** Accepts UTC and IANA zone identifiers, without Luxon's fixed-offset or host-zone aliases. */
+/** Accepts UTC, runtime-supported IANA aliases, and numeric offsets supported by Intl. */
 export function isValidTimeZone(timeZone: string): boolean {
-  return timeZone === "UTC" || (IANA_IDENTIFIER_PATTERN.test(timeZone) && IANAZone.isValidZone(timeZone))
+  if (timeZone === "UTC" || (IANA_IDENTIFIER_PATTERN.test(timeZone) && IANAZone.isValidZone(timeZone))) return true
+  if (!UTC_OFFSET_PATTERN.test(timeZone)) return false
+  try {
+    new Intl.DateTimeFormat("en", { timeZone })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Converts Intl's numeric offset spelling to Luxon's fixed-offset zone. */
+function luxonZone(timeZone: string): string | Zone {
+  const offset = UTC_OFFSET_PATTERN.exec(timeZone)
+  if (!offset) return timeZone
+  const minutes = Number(offset[2]) * 60 + Number(offset[3])
+  return FixedOffsetZone.instance((offset[1] === "-" ? -1 : 1) * minutes)
 }
 
 /** Validates a real ISO civil date without accepting normalized or expanded date forms. */
@@ -31,7 +47,7 @@ export function resolveLocalDateTime(localDate: string, time: string, timeZone: 
   if (time.length !== LOCAL_TIME_LENGTH || !TIME_PATTERN.test(time)) return { kind: "invalid", field: "time" }
   const [year, month, day] = localDate.split("-").map(Number)
   const [hour, minute] = time.split(":").map(Number)
-  const date = DateTime.fromObject({ year, month, day, hour, minute }, { zone: timeZone })
+  const date = DateTime.fromObject({ year, month, day, hour, minute }, { zone: luxonZone(timeZone) })
   if (!date.isValid) return { kind: "invalid", field: "date" }
   if (date.toISODate() !== localDate || date.toFormat("HH:mm") !== time) return { kind: "nonexistent" }
   const candidates = [...new Set(date.getPossibleOffsets().map((candidate) => candidate.toMillis()))].sort(
@@ -45,7 +61,7 @@ export function resolveLocalDateTime(localDate: string, time: string, timeZone: 
 /** Formats a valid instant in a supported zone, rejecting invalid input instead of using the host zone. */
 function instantAt(timestamp: number, timeZone: string): DateTime<true> {
   if (!Number.isFinite(timestamp) || !isValidTimeZone(timeZone)) throw new RangeError("Invalid instant or time zone")
-  const date = DateTime.fromMillis(timestamp, { zone: timeZone })
+  const date = DateTime.fromMillis(timestamp, { zone: luxonZone(timeZone) })
   if (!date.isValid) throw new RangeError("Invalid instant")
   return date
 }
@@ -71,7 +87,8 @@ export function addCivilDays(localDate: string, days: number): string | null {
 /** Returns actual exclusive bounds of a civil day, including midnight gaps and skipped following dates. */
 export function localDayBounds(localDate: string, timeZone: string): { timeMin: string; timeMax: string } | null {
   if (!isValidLocalDate(localDate) || !isValidTimeZone(timeZone)) return null
-  const start = DateTime.fromISO(localDate, { zone: timeZone }).startOf("day")
+  const zone = luxonZone(timeZone)
+  const start = DateTime.fromISO(localDate, { zone }).startOf("day")
   if (!start.isValid || start.toISODate() !== localDate) return null
   const end = start.plus({ days: 1 }).startOf("day")
   if (!end.isValid) return null

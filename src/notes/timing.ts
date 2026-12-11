@@ -75,10 +75,10 @@ export function resolveNoteTiming(
   if (instruction.kind !== "schedule" && instruction.kind !== "relative-duration")
     return { kind: "ready", timing: instruction }
   const zone = instruction.timeZone ?? defaultZone
-  if (!zone || !isValidTimeZone(zone) || (zone !== "UTC" && !zone.includes("/")))
+  if (!zone || !isValidTimeZone(zone))
     return {
       kind: "clarification",
-      question: "Which timezone should I use? Please give an IANA timezone such as Asia/Kolkata or UTC.",
+      question: "Which timezone should I use? Please give a supported timezone such as Asia/Kolkata, UTC or +05:30.",
     }
   if (!Number.isFinite(receivedAtMs))
     return { kind: "clarification", question: "Please give an explicit future date and time." }

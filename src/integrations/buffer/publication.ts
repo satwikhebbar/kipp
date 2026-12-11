@@ -136,8 +136,6 @@ export class BufferPublicationDO implements DurableObject {
             repair: "configuration",
             ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
           })
-        if (!currentProfile)
-          return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
         if (
           latest.phase !== "finished" ||
           latest.result?.kind !== "rejected" ||
@@ -150,6 +148,14 @@ export class BufferPublicationDO implements DurableObject {
           !isNoteTimingFuture(latest.approved.command.timing)
         )
           return new Response("Retry is not eligible", { status: 409 })
+        if (!currentProfile)
+          return Response.json(
+            await this.finish(latest, {
+              kind: "rejected",
+              reason: "destination-changed",
+              repair: "configuration",
+            }),
+          )
         const next: PublicationRecord = {
           ...latest,
           phase: "prepared",

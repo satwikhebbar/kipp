@@ -140,14 +140,17 @@ it.each([
   ["2027-04-04", "01:45", "Australia/Lord_Howe", "occurs twice"],
   ["2027-02-30", "12:00", "UTC", "valid posting date"],
   ["2027-01-01", "25:00", "UTC", "valid posting date"],
-  ["2027-01-01", "12:00", "IST", "Which timezone"],
   ["2027-01-01", "12:00", "Not/AZone", "Which timezone"],
-  ["2027-01-01", "12:00", "+05:30", "Which timezone"],
 ])("clarifies invalid or ambiguous %s %s %s", (date, time, zone, question) => {
   expect(resolveNoteTiming(schedule(date, time, zone), null, receipt, "Asia/Kolkata", now)).toMatchObject({
     kind: "clarification",
     question: expect.stringContaining(question),
   })
+})
+
+it.each(["GMT", "IST", "+05:30"])("uses profile-supported timezone alias %s for Notes defaults", (zone) => {
+  const result = resolveNoteTiming(schedule("2027-01-02", "12:00"), null, receipt, zone, now)
+  expect(result).toMatchObject({ kind: "ready", timing: { kind: "schedule", timeZone: zone } })
 })
 
 it("requires a zone for exact scheduling and never converts past times to immediate", () => {
