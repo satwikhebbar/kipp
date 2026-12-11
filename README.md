@@ -170,13 +170,14 @@ before adding or changing a variable. Never commit credentials.
 | --- | --- |
 | Telegram | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_ALLOWED_USER_ID` |
 | LLM | `LLM_API_KEY`, `LLM_PROVIDER`, optional `LLM_MODEL`, `LLM_MAX_RETRIES`; meal planning additionally requires `OPENROUTER_API_KEY` |
-| LinkedIn OAuth | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_AUTHOR_URN`, optional `LINKEDIN_REDIRECT_ORIGIN` |
+| LinkedIn OAuth | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, optional `LINKEDIN_REDIRECT_ORIGIN`; author URN is in the protected profile |
 | Google OAuth | `GOOGLE_CALENDAR_CLIENT_ID`, `GOOGLE_CALENDAR_CLIENT_SECRET`, optional `GOOGLE_CALENDAR_REDIRECT_ORIGIN` |
 | GitHub style prompt | `GITHUB_PAT`, `DATA_REPO_OWNER`, `DATA_REPO_NAME`, `DATA_REPO_BRANCH`, optional `PROMPT_STYLE_PATH` |
-| Notion | `NOTION_API_KEY`, `NOTION_IDEAS_DATA_SOURCE_ID` (bare UUID, see step 6), optional `NOTION_FREE_TIER` (`"false"` disables the 350 ms request throttle) |
+| Notion | `NOTION_API_KEY`, optional `NOTION_FREE_TIER` (`"false"` disables the 350 ms request throttle); Ideas data source ID is in the protected profile |
 | Token encryption | `TOKEN_ENCRYPTION_KEY_IDS`, plus one `TOKEN_ENCRYPTION_KEY_<key-id>` secret per listed ID |
 | Access | `ACCESS_TEAM`, `ACCESS_AUDIENCE`, `ACCESS_ADMIN_EMAILS` |
-| Workflow behavior | `SUBSTACK_RSS_URL`, `POSTING_CADENCE_DAYS`, `WAIT_FOR_FEEDBACK_HOURS`, `TIMEZONE` |
+| Workflow behavior | `POSTING_CADENCE_DAYS`, `WAIT_FOR_FEEDBACK_HOURS`; RSS URL and timezone are in the protected profile |
+| Shared profile | `APP_DB` D1 binding; see [shared profile operations](docs/production-runtime-configuration.md#shared-profile) |
 | Runtime | `DEPLOYMENT_ENV`, optional `LOG_LEVEL` |
 
 Generate a 32-byte base64url encryption key and store it under the active key
@@ -191,9 +192,8 @@ pnpm wrangler secret put TOKEN_ENCRYPTION_KEY_k20260720a
 key may decrypt. To rotate keys, add the new ID and secret, call
 `POST /admin/rewrap`, then remove the old ID and secret after rewrapping succeeds.
 
-Set `SUBSTACK_RSS_URL` to the public publication feed URL (normally ending in
-`/feed`). v1 assumes public posts and uses the feed item's `content:encoded`
-body; it does not require Substack credentials or a scraping service.
+Configure the public Substack RSS feed URL in the protected Kipp profile. The
+feed normally ends in `/feed`; public posts do not need Substack credentials.
 
 ### 4. Connect LinkedIn
 
@@ -271,8 +271,8 @@ never the database ID.
      -H "Notion-Version: 2026-03-11"
    ```
 
-   and read `data_sources[0].id`. Set that bare UUID as
-   `NOTION_IDEAS_DATA_SOURCE_ID`.
+   and read `data_sources[0].id`. Save that bare UUID in the protected Kipp
+   profile as `sources.notion.ideasDataSourceId`.
 
 ### 7. Register the Telegram webhook
 
@@ -297,8 +297,9 @@ Telegram permits only one webhook per bot, so use a separate development bot.
    ```
 
    Never enable `ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK` in production.
-2. Add the Notion keys from step 6 to `.dev.vars`: `NOTION_API_KEY` and
-   `NOTION_IDEAS_DATA_SOURCE_ID`.
+2. Add `NOTION_API_KEY` to `.dev.vars`. After starting local Kipp, configure the
+   deployment's destinations, sources, owner, and timezone through the protected
+   profile endpoint. Local `pnpm dev` applies the `kipp-app` migrations.
 3. Create the local Wrangler config from the tracked `wrangler.toml`, then start
    Kipp with `pnpm dev` (normally on port 8787):
 
@@ -445,7 +446,8 @@ in either Wrangler configuration file.
 Before deploying a Calendar change, confirm that production has the
 `CALENDAR_WORKFLOW`, `TOKEN_VAULT`, and `INTERACTION_ROUTER` bindings from the
 checked-in Wrangler configuration; the Access-protected Google setup route; the
-Telegram webhook secret and allowed user ID; an IANA `TIMEZONE`; and production
+Telegram webhook secret and allowed user ID; an IANA timezone in the protected
+profile; and production
 token-encryption keys. Use `LOG_LEVEL=info` only when structured operational
 logs are required. Those records contain outcome categories, opaque workflow or
 interaction IDs, safe failure details, and retry counts—never Calendar content,

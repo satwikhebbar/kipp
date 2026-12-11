@@ -4,6 +4,7 @@ import type { Env } from "../core/types"
 import { BufferPublicationDO, NOTES_REPAIR_WAIT_MS } from "../integrations/buffer/publication"
 import { fingerprintCommand } from "../notes/review"
 import type { ApprovedPublication, BufferCreateCommand } from "../notes/types"
+import { createTestAppDb } from "./d1-test-db"
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -54,8 +55,16 @@ async function fixture(overrides: Partial<BufferCreateCommand> = {}, reviewMs = 
   let accountId = "account"
   let connectionId = "connection"
   let usable = true
+  let profileAvailable = true
   const env = {
-    BUFFER_SUBSTACK_CHANNEL_ID: "channel",
+    TELEGRAM_BOT_TOKEN: "123:token",
+    TELEGRAM_ALLOWED_USER_ID: "42",
+    APP_DB: createTestAppDb({
+      channelId: "channel",
+      afterProfileRead: () => {
+        if (!profileAvailable) throw new Error("APP_DB unavailable")
+      },
+    }),
     TOKEN_VAULT: {
       idFromName: (id: string) => id,
       get: () => ({
@@ -115,6 +124,7 @@ async function fixture(overrides: Partial<BufferCreateCommand> = {}, reviewMs = 
     candidateVersion: 1,
     fingerprint: await fingerprintCommand(actualCommand),
     command: actualCommand,
+    profileIdentity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
     deadlineMs: Date.now() + reviewMs,
     approval: {
       userId: "42",
@@ -152,11 +162,21 @@ async function fixture(overrides: Partial<BufferCreateCommand> = {}, reviewMs = 
       accountId = account
       connectionId = connection
     },
+    changeChannel: async (channelId: string) => {
+      await env.APP_DB?.prepare(
+        "UPDATE user_profile SET destinations_json = ?, revision = revision + 1 WHERE singleton_key = 'primary'",
+      )
+        .bind(JSON.stringify({ version: 1, buffer: { substackChannelId: channelId } }))
+        .run()
+    },
     revoke: () => {
       usable = false
     },
     restore: () => {
       usable = true
+    },
+    makeProfileUnavailable: () => {
+      profileAvailable = false
     },
   }
 }
@@ -208,6 +228,17 @@ it("rejects modified approvals and fingerprints without sending", async () => {
     409,
   )
   expect((await h.call("submit", { fingerprint: "other" })).status).toBe(409)
+  expect(h.writes()).toBe(0)
+})
+
+it("rejects a Buffer approval after the profile destination changes", async () => {
+  const h = await fixture()
+  await h.changeChannel("replacement-channel")
+  expect(await (await h.call("submit")).json()).toMatchObject({
+    kind: "rejected",
+    reason: "destination-changed",
+    repair: "configuration",
+  })
   expect(h.writes()).toBe(0)
 })
 
@@ -306,6 +337,21 @@ it("persists no-create attempt evidence and permits an explicit same-account rep
   expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted" })
   expect(h.writes()).toBe(1)
   expect(h.db.prepare("SELECT COUNT(*) AS count FROM attempts").get()).toMatchObject({ count: 2 })
+})
+
+it("replays an accepted Retry from durable evidence when the profile database is unavailable", async () => {
+  const h = await fixture()
+  h.revoke()
+  const rejected = (await (await h.call("submit")).json()) as { attemptId: string }
+  h.restore()
+  const extra = { expectedAttemptId: rejected.attemptId, authorization: retryEvent(h) }
+  expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted", postId: "post" })
+  expect(h.writes()).toBe(1)
+
+  h.evict()
+  h.makeProfileUnavailable()
+  expect(await (await h.call("retryRejected", extra)).json()).toMatchObject({ kind: "accepted", postId: "post" })
+  expect(h.writes()).toBe(1)
 })
 
 it("rejects stale, wrong-owner and changed-account Retry, and bounds attempts to three", async () => {

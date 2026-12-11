@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { handleCadenceCron } from "../triggers/cadence"
+import { createTestAppDb } from "./d1-test-db"
 
 const NOTION_DS = "ds-1"
 
@@ -98,22 +99,20 @@ function notionFetch(pages: NotionPage[]) {
 function mockEnv() {
   const startMocks = new Map<string, ReturnType<typeof vi.fn>>()
   return {
+    APP_DB: createTestAppDb(),
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    SUBSTACK_RSS_URL: "https://test.substack.com/feed",
     LLM_API_KEY: "key",
     LLM_PROVIDER: "gemini",
     POSTING_CADENCE_DAYS: "7",
-    TELEGRAM_BOT_TOKEN: "",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "",
-    TELEGRAM_ALLOWED_USER_ID: "",
+    TELEGRAM_ALLOWED_USER_ID: "42",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: NOTION_DS,
     NOTION_FREE_TIER: "false",
     IDEA_INGEST: {
       idFromName: (name: string) => ({ name }),

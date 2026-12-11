@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest"
 import { handleBufferAuthCallback, handleBufferAuthStart } from "../triggers/buffer-auth"
+import { createTestAppDb } from "./d1-test-db"
 import { bufferHarness, tokenResponse } from "./helpers/buffer-vault"
 
 const discoveredChannel = {
@@ -15,6 +16,7 @@ const discoveredChannel = {
 afterEach(() => vi.unstubAllGlobals())
 async function setup() {
   const h = bufferHarness()
+  h.env.APP_DB = createTestAppDb({ channelId: "substack-one" })
   const start = await handleBufferAuthStart(new Request("https://attacker.test/setup/buffer"), h.env)
   const location = new URL(start.headers.get("Location") ?? "")
   const cookie = start.headers.get("Set-Cookie")?.split(";")[0] ?? ""
@@ -70,8 +72,7 @@ it("exchanges once with verifier, saves verified identity, lists manual channel 
   const response = await handleBufferAuthCallback(h.callback(), h.env)
   const text = await response.text()
   expect(response.status).toBe(200)
-  expect(text).toContain("Author: substack-one")
-  expect(text).toContain("BUFFER_SUBSTACK_CHANNEL_ID")
+  expect(text).toContain("Substack channel is ready")
   expect(text).not.toContain("access-new")
   expect(text).not.toContain("refresh-new")
   expect(fetch.mock.calls[0][1].body.get("code_verifier")).toBeTruthy()

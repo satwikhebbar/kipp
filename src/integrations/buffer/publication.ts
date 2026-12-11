@@ -1,5 +1,6 @@
 import { createTokenVault } from "../../core/token-vault-client"
 import type { Env } from "../../core/types"
+import { getMatchingUserProfile } from "../../core/user-profile"
 import { fingerprintCommand } from "../../notes/review"
 import { isNoteTimingFuture } from "../../notes/timing"
 import {
@@ -22,6 +23,20 @@ interface PublicationRecord {
   attemptId?: string
   result?: BufferCreateResult
   reconciliationAttempted?: boolean
+}
+
+/** Loads the profile authorized by this approval; undefined means it could not be read. */
+async function approvedProfile(env: Env, approved: ApprovedPublication) {
+  try {
+    return await getMatchingUserProfile(env, {
+      profileId: approved.profileIdentity.profileId,
+      ownerTelegramId: approved.profileIdentity.ownerTelegramId,
+      telegramBotId: approved.profileIdentity.telegramBotId,
+      bufferChannelId: approved.command.destination.channelId,
+    })
+  } catch {
+    return undefined
+  }
 }
 
 /** Owns one immutable approved publication and the sole permission to dispatch its create. */
@@ -87,22 +102,26 @@ export class BufferPublicationDO implements DurableObject {
       }
       if (body.op === "retryRejected") {
         if (this.live) await this.live
-        const latest = this.read()
+        const initial = this.read()
         const authorization = notesEventSchema.safeParse(body.authorization)
-        if (!latest || !authorization.success) return new Response("Invalid Retry", { status: 400 })
+        if (!initial || !authorization.success) return new Response("Invalid Retry", { status: 400 })
         const action = authorization.data
-        const owner = latest.approved.approval
+        const owner = initial.approved.approval
         if (
           action.kind !== "notes-retry" ||
-          action.workflowId !== latest.approved.workflowId ||
-          action.fingerprint !== latest.approved.fingerprint ||
+          action.workflowId !== initial.approved.workflowId ||
+          action.fingerprint !== initial.approved.fingerprint ||
           action.userId !== owner.userId ||
           action.chatId !== owner.chatId ||
-          action.version < latest.approved.candidateVersion ||
+          action.version < initial.approved.candidateVersion ||
           action.receivedAtMs > Date.now() ||
-          action.receivedAtMs >= latest.approved.deadlineMs
+          action.receivedAtMs >= initial.approved.deadlineMs
         )
           return new Response("Invalid Retry", { status: 409 })
+        const currentProfile = await approvedProfile(this.env, initial.approved)
+        const latest = this.read()
+        if (!latest || latest.approved.fingerprint !== initial.approved.fingerprint)
+          return new Response("Publication changed", { status: 409 })
         // A lost RPC response replays the same authorization; it cannot grant another attempt.
         if (
           latest.retryDeliveries?.some(
@@ -110,6 +129,13 @@ export class BufferPublicationDO implements DurableObject {
           )
         )
           return Response.json(await this.joinSubmit())
+        if (currentProfile === undefined)
+          return Response.json({
+            kind: "rejected",
+            reason: "profile-unavailable",
+            repair: "configuration",
+            ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
+          })
         if (
           latest.phase !== "finished" ||
           latest.result?.kind !== "rejected" ||
@@ -122,6 +148,14 @@ export class BufferPublicationDO implements DurableObject {
           !isNoteTimingFuture(latest.approved.command.timing)
         )
           return new Response("Retry is not eligible", { status: 409 })
+        if (!currentProfile)
+          return Response.json(
+            await this.finish(latest, {
+              kind: "rejected",
+              reason: "destination-changed",
+              repair: "configuration",
+            }),
+          )
         const next: PublicationRecord = {
           ...latest,
           phase: "prepared",
@@ -237,6 +271,9 @@ export class BufferPublicationDO implements DurableObject {
       this.finish(record, { kind: "rejected", reason, repair })
     if (Date.now() >= approved.deadlineMs) return reject("review-expired", "none")
     if (!isNoteTimingFuture(approved.command.timing)) return reject("schedule-elapsed", "none")
+    const profile = await approvedProfile(this.env, approved)
+    if (profile === undefined) return reject("profile-unavailable", "configuration")
+    if (!profile) return reject("destination-changed", "configuration")
     let access: Awaited<ReturnType<ReturnType<typeof createTokenVault>["acquireBufferAccess"]>>
     try {
       access = await createTokenVault(this.env).acquireBufferAccess()
@@ -248,7 +285,7 @@ export class BufferPublicationDO implements DurableObject {
     if (
       access.accountId !== destination.accountId ||
       access.connectionId !== destination.connectionId ||
-      this.env.BUFFER_SUBSTACK_CHANNEL_ID !== destination.channelId
+      profile.destinations.buffer?.substackChannelId !== destination.channelId
     )
       return reject("destination-changed", "configuration")
     try {

@@ -13,6 +13,13 @@ import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../cor
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { createTokenVault } from "../core/token-vault-client"
 import { type Env, INTERACTION_KIND } from "../core/types"
+import {
+  hasCompleteUserProfileIdentity,
+  ProfileConfigurationError,
+  requireMatchingUserProfile,
+  requireUserProfile,
+  userProfileMatches,
+} from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { BufferDestinationError, discoverBufferDestination } from "../integrations/buffer/client"
 import { bufferRedirectUri } from "../integrations/buffer/oauth"
@@ -28,6 +35,18 @@ import type { ApprovedPublication, BufferCreateCommand, BufferDestination, Notes
 
 const DEFAULT_LLM_RETRIES = 3
 const MAX_WRITING_SESSIONS = 5
+
+/** Converts only expected profile setup failures to replay-safe workflow data. */
+async function withProfileConfiguration<T>(
+  load: () => Promise<T>,
+): Promise<{ configured: true; value: T } | { configured: false }> {
+  try {
+    return { configured: true, value: await load() }
+  } catch (error) {
+    if (error instanceof ProfileConfigurationError) return { configured: false }
+    throw error
+  }
+}
 
 export { NOTES_UNKNOWN_MESSAGE } from "./publication"
 
@@ -61,7 +80,29 @@ export async function runNotesWorkflow(
     !p.chatId ||
     !p.requestText?.trim() ||
     !Number.isFinite(p.receivedAtMs) ||
-    (env.TELEGRAM_ALLOWED_USER_ID && p.userId !== env.TELEGRAM_ALLOWED_USER_ID)
+    !env.TELEGRAM_ALLOWED_USER_ID?.trim() ||
+    p.userId !== env.TELEGRAM_ALLOWED_USER_ID.trim()
+  )
+    return
+  const initialProfile = await checkpoint("notes-profile-identity", () =>
+    withProfileConfiguration(() => requireUserProfile(env)),
+  )
+  if (!initialProfile.configured) {
+    await notify(
+      "notes-profile-setup-needed",
+      "Kipp profile setup is incomplete. Ask the operator to configure the profile, then send /note again.",
+    )
+    return
+  }
+  const profileAtStart = initialProfile.value
+  if (
+    !hasCompleteUserProfileIdentity(p.profileIdentity) ||
+    !userProfileMatches(profileAtStart, {
+      profileId: p.profileIdentity.profileId,
+      telegramBotId: p.profileIdentity.telegramBotId,
+      ownerTelegramId: p.profileIdentity.ownerTelegramId,
+    }) ||
+    p.userId !== profileAtStart.telegramUserId
   )
     return
   const snapshot = await checkpoint("notes-snapshot", async () => {
@@ -76,7 +117,7 @@ export async function runNotesWorkflow(
         prompt,
         provider: NOTES_PROVIDER,
         model: NOTES_MODEL,
-        timeZone: env.TIMEZONE ?? null,
+        timeZone: profileAtStart.timezone,
         deadlineMs: resolveFeedbackDeadline(p.receivedAtMs, env.WAIT_FOR_FEEDBACK_HOURS),
       }
     } catch (error) {
@@ -180,6 +221,23 @@ export async function runNotesWorkflow(
         deadlineMs: snapshot.deadlineMs,
         actions: { [resume.interactionId]: INTERACTION_KIND.NOTES_CONTINUE },
       })
+      const profileCheck = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
+        withProfileConfiguration(() =>
+          requireMatchingUserProfile(env, {
+            profileId: profileAtStart.id,
+            telegramBotId: profileAtStart.telegramBotId,
+            ownerTelegramId: profileAtStart.telegramUserId,
+          }),
+        ),
+      )
+      if (!profileCheck.configured || !profileCheck.value) {
+        turn = createConversationTurn()
+        await notify(
+          `notes-profile-changed-${version}`,
+          "The Kipp profile or Buffer destination changed during this review. Start a fresh /note before publishing.",
+        )
+        return
+      }
       if (!accepted || processed.has(accepted.deliveryId)) continue
       processed.add(accepted.deliveryId)
       turn = createConversationTurn()
@@ -315,7 +373,7 @@ export async function runNotesWorkflow(
       }
       return true
     })
-    const commentary = `${generated.draft && resolution?.kind === "ready" ? generated.draft.commentary : "I couldn't reshape it. Here is the last valid Note for approval."}${attachmentUrl ? `\nEmbedded card: ${attachmentUrl}` : ""}`
+    const commentary = `${generated.draft && resolution?.kind === "ready" ? generated.draft.commentary : "I couldn't reshape it. Here is the last valid Note for approval."}\nBuffer destination: ${destination.channelId}${attachmentUrl ? `\nEmbedded card: ${attachmentUrl}` : ""}`
     const timingLabel =
       session < MAX_WRITING_SESSIONS
         ? `${noteTimingLabel(reviewTiming)} Reply with feedback or tap Revise.`
@@ -380,6 +438,24 @@ export async function runNotesWorkflow(
         actions: actionMap,
         deadlineMs: snapshot.deadlineMs,
       })
+      const profileCheck = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
+        withProfileConfiguration(() =>
+          requireMatchingUserProfile(env, {
+            profileId: profileAtStart.id,
+            telegramBotId: profileAtStart.telegramBotId,
+            ownerTelegramId: profileAtStart.telegramUserId,
+            bufferChannelId: destination.channelId,
+          }),
+        ),
+      )
+      if (!profileCheck.configured || !profileCheck.value) {
+        turn = createConversationTurn()
+        await notify(
+          `notes-profile-changed-${version}`,
+          "The Kipp profile or Buffer destination changed during this review. Start a fresh /note before publishing.",
+        )
+        return
+      }
       if (!accepted || processed.has(accepted.deliveryId)) continue
       processed.add(accepted.deliveryId)
       turn = createConversationTurn()
@@ -431,6 +507,11 @@ export async function runNotesWorkflow(
           candidateVersion: version,
           fingerprint,
           command,
+          profileIdentity: {
+            profileId: profileAtStart.id,
+            telegramBotId: profileAtStart.telegramBotId,
+            ownerTelegramId: profileAtStart.telegramUserId,
+          },
           deadlineMs: snapshot.deadlineMs,
           approval: {
             userId: p.userId,
@@ -472,18 +553,14 @@ async function resolveNotesConnection(
   { kind: "ready"; destination: BufferDestination } | { kind: "blocked"; message: string; reauthorize: boolean }
 > {
   const blocked = (message: string, reauthorize = false) => ({ kind: "blocked" as const, message, reauthorize })
-  if (!env.BUFFER_PUBLICATIONS || !env.BUFFER_SUBSTACK_CHANNEL_ID)
-    return blocked(
-      "Notes publication needs the Buffer binding and configured Substack channel ID. Ask the operator to configure them.",
-    )
+  const profile = await requireUserProfile(env)
+  const channelId = profile.destinations.buffer?.substackChannelId
+  if (!env.BUFFER_PUBLICATIONS || !channelId)
+    return blocked("Notes publication needs a Buffer channel in the Kipp profile. Ask the operator to configure it.")
   try {
     const access = await createTokenVault(env).acquireBufferAccess()
     if (access.kind !== "usable") return blocked("Buffer isn't connected or needs reauthorization.", true)
-    const destination = await discoverBufferDestination(
-      access.accessToken,
-      access.connectionId,
-      env.BUFFER_SUBSTACK_CHANNEL_ID,
-    )
+    const destination = await discoverBufferDestination(access.accessToken, access.connectionId, channelId)
     if (destination.accountId !== access.accountId)
       return blocked(
         "The configured channel does not match the connected Buffer account. Check the channel configuration.",

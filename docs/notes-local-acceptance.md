@@ -34,9 +34,9 @@ its presence and usability must be checked through setup rather than token dumps
 | Writer | `OPENROUTER_API_KEY` with access/budget for pinned `openai/gpt-6-luna`. Shared `LLM_MODEL` does not select the Notes model. | Provision the existing OpenRouter secret in Dashboard and verify model access. |
 | Writing prompt | `GITHUB_PAT`, `DATA_REPO_OWNER`, `DATA_REPO_NAME`; optional `PROMPT_NOTES_PATH`. Verify the actual selected file and review its audience/style. | Same access and reviewed prompt. Do not rely on an accidental missing-file fallback for release. |
 | Buffer app | `BUFFER_CLIENT_ID`, `BUFFER_CLIENT_SECRET`; `BUFFER_REDIRECT_ORIGIN=https://<reserved-dev-host>`. Register exactly that origin plus `/auth/buffer/callback`. | Register the production HTTPS callback separately and set production origin/client credentials in Dashboard. |
-| Destination | `BUFFER_SUBSTACK_CHANNEL_ID`, connected Substack channel and working queue slots. | Provision/validate the intended single channel separately. |
+| Destination | Configure the intended Buffer channel in the local profile; connect the Substack channel and verify queue slots. | Provision/validate the intended single channel separately in the protected profile. |
 | Encryption | `TOKEN_ENCRYPTION_KEY_IDS` and a valid base64url 32-byte `TOKEN_ENCRYPTION_KEY_<id>` for each listed ID; preserve keys needed to decrypt existing grants. Presence alone does not establish key validity. | Preserve existing key ring in Dashboard. Never copy local encrypted vault records into production. |
-| Timing/review | Valid IANA `TIMEZONE`; verify effective `WAIT_FOR_FEEDBACK_HOURS` and `LLM_MAX_RETRIES`, including `.dev.vars` overrides. | Set deliberate production values. Effective review window is capped at 11h45m. |
+| Timing/review | Set an IANA timezone in the local profile when needed; verify effective `WAIT_FOR_FEEDBACK_HOURS` and `LLM_MAX_RETRIES`, including `.dev.vars` overrides. | Set deliberate profile and runtime values. Effective review window is capped at 11h45m. |
 | Setup access | Existing explicit development fallback, or a real Access-protected development hostname. OAuth needs HTTPS and a browser cookie round trip. | `ACCESS_TEAM`, `ACCESS_AUDIENCE`, `ACCESS_ADMIN_EMAILS`; Access protects setup/callback/admin routes. Only `/webhook/telegram` has the Telegram bypass. No insecure local fallback. |
 
 Secrets stay in ignored `.dev.vars` locally; non-secret text belongs in local
@@ -65,6 +65,7 @@ Object, plus a Workflow binding. All production entries are already tracked.
 | `INTERACTION_ROUTER` / `InteractionRouterDO` | Existing `v2`; schema initializes in application code. | Retain existing namespace and migration history. |
 | `BUFFER_PUBLICATIONS` / `BufferPublicationDO` | `v4` declares the SQLite class. Constructor creates `publication` and `attempts` tables automatically. No manual SQL command. | Worker deployment applies pending Durable Object lifecycle declarations; tables initialize on first object use. Preserve evidence thereafter. |
 | `NOTES_WORKFLOW` / `NotesWorkflow` | Binding name `NOTES_WORKFLOW`, workflow name `kipp-notes`; Wrangler emulates locally. | Deployed with the tracked manifest. No separate manual SQL/bootstrap call. |
+| `APP_DB` | Required shared application D1. Apply `app-migrations` and configure the singleton profile using [shared profile operations](production-runtime-configuration.md#shared-profile). `pnpm dev` applies local migrations. | Provisioned independently from `MEAL_PLANNING_DB`; profile setup and consumer configuration are described in [shared profile operations](production-runtime-configuration.md#shared-profile). |
 | `MEAL_PLANNING_DB` | Unrelated existing D1. `pnpm dev` runs the package's `predev` hook to apply local migrations. | Normal deployment script applies pending meal-planner D1 migrations before uploading. These are shared-app maintenance, not Notes schema. |
 
 For a fresh local config, add these blocks without overwriting existing values
@@ -123,6 +124,7 @@ The `predev` hook applies local D1 migrations. If starting Wrangler directly,
 perform the shared-app step explicitly first:
 
 ```bash
+rtk proxy pnpm exec wrangler d1 migrations apply APP_DB --local --config wrangler.local.toml
 rtk proxy pnpm exec wrangler d1 migrations apply MEAL_PLANNING_DB --local --config wrangler.local.toml
 rtk proxy pnpm exec wrangler dev --config wrangler.local.toml
 ```

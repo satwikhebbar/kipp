@@ -88,13 +88,12 @@ export function validateSubstackChannel(
   discovery: BufferDiscovery,
   channelId?: string,
 ): { ready: boolean; message: string } {
-  if (!channelId)
-    return { ready: false, message: "Set BUFFER_SUBSTACK_CHANNEL_ID to one of the Substack channel IDs listed below." }
+  if (!channelId) return { ready: false, message: "Add one of the Substack channel IDs to the Kipp profile." }
   const channel = discovery.channels.find((channel) => channel.id === channelId)
   if (!channel)
     return {
       ready: false,
-      message: "Configured channel is not available to this Buffer account. Check BUFFER_SUBSTACK_CHANNEL_ID.",
+      message: "The configured Kipp profile channel is not available to this Buffer account.",
     }
   if (channel.service !== "substack") return { ready: false, message: "Configured channel must be a Substack channel." }
   if (channel.isDisconnected) return { ready: false, message: "Reconnect your Substack channel inside Buffer." }

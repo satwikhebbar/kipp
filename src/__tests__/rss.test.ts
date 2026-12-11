@@ -5,6 +5,7 @@ vi.mock("../providers/index", () => ({ createToolProvider: vi.fn(() => mockProvi
 
 import { createToolProvider } from "../providers/index"
 import { handleRssCron, itemIdentity, parseRssFeed } from "../triggers/rss"
+import { createTestAppDb } from "./d1-test-db"
 import { createFakeIdeaIngestStub } from "./helpers/idea-ingest-stub"
 
 const mockFetch = vi.hoisted(() => vi.fn())
@@ -86,20 +87,18 @@ function knownSubstackResult(link: string) {
 function mockEnv() {
   const { stub, ingestFetches } = createFakeIdeaIngestStub({ pageId: "page_1", ideaId: "1" })
   return {
-    SUBSTACK_RSS_URL: "https://test.substack.com/feed",
+    APP_DB: createTestAppDb({ rssUrl: "https://test.substack.com/feed", userId: "42" }),
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "gemini",
     POSTING_CADENCE_DAYS: "7",
-    TELEGRAM_BOT_TOKEN: "",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "",
-    TELEGRAM_ALLOWED_USER_ID: "",
+    TELEGRAM_ALLOWED_USER_ID: "42",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     IDEA_INGEST: stub,
     ingestFetches,
@@ -184,8 +183,8 @@ describe("handleRssCron", () => {
       }),
     )
 
-    const first = env.ingestFetches.get("ingest:rss:v2:guid:first-guid:0")
-    const second = env.ingestFetches.get("ingest:rss:v2:guid:first-guid:1")
+    const first = env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:0")
+    const second = env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:1")
     if (!first || !second) throw new Error("expected raw Substack ingests")
     expect(JSON.parse(first.mock.calls[0][1].body)).toMatchObject({
       key: "rss:v2:guid:first-guid:0",
@@ -214,8 +213,9 @@ describe("handleRssCron", () => {
     const telegramBodies = setupFetch({ rssXml: SAMPLE_RSS, knownLinks: [] })
     mockProvider.generate.mockResolvedValue(submitIdeas())
     const env = mockEnv()
-    env.TELEGRAM_BOT_TOKEN = "bot-token"
+    env.TELEGRAM_BOT_TOKEN = "123:token"
     env.TELEGRAM_ALLOWED_USER_ID = "123"
+    env.APP_DB = createTestAppDb({ rssUrl: "https://test.substack.com/feed", userId: "123" })
 
     await handleRssCron(env as never)
 
@@ -252,10 +252,10 @@ describe("handleRssCron", () => {
 
     await handleRssCron(env as never)
 
-    expect(env.ingestFetches.get("ingest:rss:v2:guid:first-guid:0")).toBeDefined()
-    expect(env.ingestFetches.get("ingest:rss:v2:guid:first-guid:4")).toBeDefined()
-    expect(env.ingestFetches.get("ingest:rss:v2:guid:first-guid:5")).toBeUndefined()
-    const first = env.ingestFetches.get("ingest:rss:v2:guid:first-guid:0")
+    expect(env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:0")).toBeDefined()
+    expect(env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:4")).toBeDefined()
+    expect(env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:5")).toBeUndefined()
+    const first = env.ingestFetches.get("ingest:ds-1:rss:v2:guid:first-guid:0")
     if (!first) throw new Error("expected the highest-scoring raw Substack ingest")
     expect(JSON.parse(first.mock.calls[0][1].body).idea).toMatchObject({ title: "Ten" })
     expect(JSON.parse(first.mock.calls[0][1].body).idea.body).not.toContain("viralityScore")
@@ -273,7 +273,7 @@ describe("handleRssCron", () => {
     mockProvider.generate.mockResolvedValue(submitIdeas([SUBMITTED_IDEAS[0]]))
     const env = mockEnv()
     await handleRssCron(env as never)
-    expect(env.ingestFetches.get("ingest:rss:v2:link:https://test.substack.com/p/one:0")).toBeDefined()
+    expect(env.ingestFetches.get("ingest:ds-1:rss:v2:link:https://test.substack.com/p/one:0")).toBeDefined()
   })
 
   it("fails before writing when content:encoded is absent", async () => {

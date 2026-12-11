@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vites
 import { promptForActions } from "../core/action-prompt"
 import { type Env, INTERACTION_KIND } from "../core/types"
 import type { ToolConversationMessage } from "../providers"
+import { createTestAppDb } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 import { workflowTimeoutError } from "./fixtures/workflow-timeout"
 
@@ -159,15 +160,15 @@ let testRouter = sqliteInteractionRouter()
 
 function environment(): Env {
   return {
-    TELEGRAM_BOT_TOKEN: "bot-token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "deepseek",
     LLM_MAX_RETRIES: "0",
-    TIMEZONE: "Asia/Kolkata",
     GOOGLE_CALENDAR_REDIRECT_ORIGIN: "https://dev.kipp.example/",
     TELEGRAM_ALLOWED_USER_ID: "42",
     INTERACTION_ROUTER: testRouter.namespace,
+    APP_DB: createTestAppDb(),
   } as unknown as Env
 }
 
@@ -239,7 +240,8 @@ function telegramMock() {
 async function run(step: ReturnType<typeof createStep>, requestText?: string, timeZone?: string): Promise<void> {
   const workflow = new CalendarWorkflow({} as never, {} as never)
   const env = environment()
-  if (timeZone) env.TIMEZONE = timeZone
+  if (timeZone)
+    env.APP_DB?.prepare("UPDATE user_profile SET timezone = ? WHERE singleton_key = 'primary'").bind(timeZone).run()
   Object.assign(workflow, { env })
   await (workflow as unknown as { run: (event: unknown, step: unknown) => Promise<void> }).run(
     workflowEvent(requestText),
@@ -296,6 +298,39 @@ describe("agent-centered CalendarWorkflow", () => {
     vitest.unstubAllGlobals()
   })
 
+  it("sends profile setup guidance when the owner profile cannot be loaded", async () => {
+    const env = environment()
+    env.APP_DB = undefined as never
+    const telegram = telegramMock()
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+
+    await workflow.run(workflowEvent() as never, createStep() as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(telegram).toHaveBeenCalledWith(
+      expect.stringContaining("sendMessage"),
+      expect.objectContaining({ body: expect.stringContaining("Kipp profile setup is incomplete") }),
+    )
+  })
+
+  it("sends profile setup guidance when the checkpoint replays an unconfigured outcome", async () => {
+    const env = environment()
+    const telegram = telegramMock()
+    const step = createStep()
+    step.do.mockResolvedValueOnce({ configured: false })
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+
+    await workflow.run(workflowEvent() as never, step as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(telegram).toHaveBeenCalledWith(
+      expect.stringContaining("sendMessage"),
+      expect.objectContaining({ body: expect.stringContaining("Kipp profile setup is incomplete") }),
+    )
+  })
+
   it.each([
     "notify",
     "register",
@@ -344,6 +379,50 @@ describe("agent-centered CalendarWorkflow", () => {
     queueReady(ONE_OFF)
     await workflow.run(event as never, createStep() as never)
     expect(mockUpdateManagedEvent).toHaveBeenCalledTimes(1)
+  })
+
+  it("rejects an unexpired legacy Calendar edit context without a timezone", async () => {
+    const env = environment()
+    const telegram = telegramMock()
+    const sessionId = "legacy-edit-without-timezone"
+    const resourceId = "calendar:legacy"
+    const context = {
+      baseline: ONE_OFF,
+      messages: [],
+      original: workflowEvent().payload,
+      resourceId,
+      // Contexts written before timezone was checkpointed have no timeZone.
+    }
+    const interactionRouter = env.INTERACTION_ROUTER
+    if (!interactionRouter) throw new Error("Missing interaction router")
+    const router = interactionRouter.get(interactionRouter.idFromName("telegram-chat:123"))
+    await router.fetch("https://interaction-router/edit-context", {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId,
+        resourceId,
+        userId: "42",
+        expiresAt: Date.now() + 60_000,
+        context,
+      }),
+    })
+    const workflow = new CalendarWorkflow({} as never, {} as never)
+    Object.assign(workflow, { env })
+    const event = {
+      ...workflowEvent(),
+      payload: {
+        ...workflowEvent().payload,
+        edit: { sessionId, userId: "42", text: "Move it" },
+      },
+    }
+    const step = createStep()
+
+    await workflow.run(event as never, step as never)
+
+    expect(mockGenerate).not.toHaveBeenCalled()
+    expect(step.do.mock.calls.map(([name]) => name)).not.toContain("calendar-edit-claim")
+    expect(telegram).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(telegram.mock.calls)).toContain("This calendar edit window has ended")
   })
 
   it.each([

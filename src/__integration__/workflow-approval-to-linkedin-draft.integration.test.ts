@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
+import { createTestAppDb } from "../__tests__/d1-test-db"
 import { workflowTimeoutError } from "../__tests__/fixtures/workflow-timeout"
 import type { Env } from "../core/types"
 import { PipelineWorkflow } from "../linkedin/workflow"
@@ -24,30 +25,28 @@ function mockDoNamespace() {
   } as never
 }
 
-function baseEnv(overrides?: Partial<Env>): Env {
+function baseEnv(overrides?: Partial<Env> & Record<string, unknown>): Env {
   return {
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
     TELEGRAM_ALLOWED_USER_ID: "42",
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK: "true",
     DEPLOYMENT_ENV: "development",
     LLM_API_KEY: "direct-key",
     OPENROUTER_API_KEY: "router-key",
     LLM_PROVIDER: "deepseek",
     POSTING_CADENCE_DAYS: "7",
-    SUBSTACK_RSS_URL: "",
     WAIT_FOR_FEEDBACK_HOURS: "168",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     TOKEN_VAULT: mockDoNamespace(),
+    APP_DB: createTestAppDb({ authorUrn: "urn:li:person:123" }),
     INTERACTION_ROUTER: createFakeInteractionRouter().namespace,
     PIPELINE_WORKFLOW: {} as never,
     ...overrides,
@@ -102,7 +101,12 @@ function makeStep() {
 
 function makeEvent() {
   return {
-    payload: { pageId: "page_1", ideaId: "1", source: "manual" },
+    payload: {
+      pageId: "page_1",
+      ideaId: "1",
+      source: "manual",
+      identity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
+    },
     instanceId: "wf-1",
     timestamp: new Date(),
     workflowName: "",
@@ -135,6 +139,47 @@ describe("workflow-approval-to-linkedin-draft", () => {
       await harness.dispose()
     }
   }, 30_000)
+
+  it("rejects an approval after restart when the reviewed LinkedIn destination has changed", async () => {
+    const harness = await createWorkflowSanity({ model: scriptedLinkedIn, persistent: true })
+    try {
+      expect(await harness.message("/generate 1")).toBe(200)
+      const review = await harness.waitMessage(/^Draft for idea/)
+      const keyboard = review.replyMarkup?.inline_keyboard as Array<Array<{ text: string; callback_data?: string }>>
+      const approve = keyboard.flat().find((button) => /^Approve/.test(button.text))
+      if (!approve?.callback_data) throw new Error("Missing LinkedIn approval callback")
+      await harness.until(() =>
+        harness.state.registrations.find((item) => item.callbackToken === approve.callback_data),
+      )
+      expect(harness.state.linkedinWrites).toHaveLength(0)
+
+      await harness.reboot()
+      await harness.setLinkedInAuthorUrn("urn:li:person:changed")
+      expect(
+        await harness.update({
+          callback_query: {
+            id: "replay-approval",
+            from: { id: 42 },
+            message: { message_id: review.messageId, chat: { id: 100 } },
+            data: approve.callback_data,
+          },
+        }),
+      ).toBe(200)
+      await harness.waitStatus("linkedin")
+
+      expect(harness.state.linkedinWrites).toHaveLength(0)
+      expect(harness.network.getState().notionPages.get("page_1")?.status).toBe("awaiting-feedback")
+      expect(
+        harness.network
+          .getState()
+          .telegramMessages.some((message) => message.text.includes("destination or owner changed after this review")),
+      ).toBe(true)
+      expect(harness.state.failures).toEqual([])
+    } finally {
+      await harness.dispose()
+    }
+  }, 30_000)
+
   it("generates draft, notifies, publishes to LinkedIn, and archives on approval", async () => {
     const { fetch, getState } = createFakeNetwork({
       notionPages: [RAW_PAGE],
@@ -143,11 +188,11 @@ describe("workflow-approval-to-linkedin-draft", () => {
     vi.stubGlobal("fetch", fetch)
 
     const step = makeStep()
-    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__" } })
+    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__", userId: 42 } })
 
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
-      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "my-token", LINKEDIN_AUTHOR_URN: "urn:li:person:123" },
+      env: { ...baseEnv({ profileAuthorUrn: "urn:li:person:123" }), LINKEDIN_ACCESS_TOKEN: "my-token" },
     })
 
     const outcome = await (
@@ -199,11 +244,11 @@ describe("workflow-approval-to-linkedin-draft", () => {
     vi.stubGlobal("fetch", fetch)
 
     const step = makeStep()
-    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__" } })
+    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__", userId: 42 } })
 
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
-      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "", LINKEDIN_AUTHOR_URN: "" },
+      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "" },
     })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(makeEvent(), {
@@ -236,12 +281,12 @@ describe("workflow-approval-to-linkedin-draft", () => {
 
     const step = makeStep()
     step.waitForEvent
-      .mockResolvedValueOnce({ type: "event", payload: { text: "Make it shorter" } })
-      .mockResolvedValueOnce({ type: "event", payload: { text: "__approve__" } })
+      .mockResolvedValueOnce({ type: "event", payload: { text: "Make it shorter", userId: 42 } })
+      .mockResolvedValueOnce({ type: "event", payload: { text: "__approve__", userId: 42 } })
 
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
-      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "my-token", LINKEDIN_AUTHOR_URN: "urn:li:person:123" },
+      env: { ...baseEnv({ profileAuthorUrn: "urn:li:person:123" }), LINKEDIN_ACCESS_TOKEN: "my-token" },
     })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(makeEvent(), {
@@ -273,11 +318,11 @@ describe("workflow-approval-to-linkedin-draft", () => {
 
     const step = makeStep()
     step.waitForEvent
-      .mockResolvedValueOnce({ type: "event", payload: { text: "Shorten" } })
+      .mockResolvedValueOnce({ type: "event", payload: { text: "Shorten", userId: 42 } })
       .mockRejectedValueOnce(workflowTimeoutError())
 
     const wf = new PipelineWorkflow({} as never, {} as never)
-    Object.assign(wf, { env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "", LINKEDIN_AUTHOR_URN: "" } })
+    Object.assign(wf, { env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "" } })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(makeEvent(), {
       do: step.do,
@@ -319,7 +364,7 @@ describe("workflow-approval-to-linkedin-draft", () => {
     const step = makeStep()
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
-      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "valid-token", LINKEDIN_AUTHOR_URN: "urn:li:person:123" },
+      env: { ...baseEnv({ profileAuthorUrn: "urn:li:person:123" }), LINKEDIN_ACCESS_TOKEN: "valid-token" },
     })
 
     await expect(
@@ -407,11 +452,11 @@ describe("workflow-approval-to-linkedin-draft", () => {
     )
 
     const step = makeStep()
-    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__" } })
+    step.waitForEvent.mockResolvedValue({ type: "event", payload: { text: "__approve__", userId: 42 } })
 
     const wf = new PipelineWorkflow({} as never, {} as never)
     Object.assign(wf, {
-      env: { ...baseEnv(), LINKEDIN_ACCESS_TOKEN: "valid-token", LINKEDIN_AUTHOR_URN: "urn:li:person:123" },
+      env: { ...baseEnv({ profileAuthorUrn: "urn:li:person:123" }), LINKEDIN_ACCESS_TOKEN: "valid-token" },
     })
 
     await (wf as unknown as { run: (e: unknown, s: unknown) => Promise<void> }).run(makeEvent(), {

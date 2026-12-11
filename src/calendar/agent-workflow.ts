@@ -4,6 +4,7 @@ import { presentConversationTurn } from "../core/conversation-presenter"
 import { type ConversationTurnCoordinator, createConversationTurn } from "../core/conversation-turn"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type WorkflowInteractionKind } from "../core/types"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption } from "../core/workflow-events"
 import {
   type CalendarAttendee,
@@ -104,7 +105,39 @@ export async function runAgentCenteredCalendarWorkflow(
   editContext?: CalendarEditContext,
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "calendar-workflow-run", outcome: "started" })
-  const timeZone = env.TIMEZONE || CALENDAR_TIMEZONE_DEFAULT
+  let timeZone: string
+  try {
+    if (editContext) {
+      timeZone = editContext.timeZone
+    } else {
+      const profile = (await step.do("calendar-agent-time-zone", async () => {
+        try {
+          return {
+            configured: true as const,
+            timeZone: (await requireUserProfile(env)).timezone || CALENDAR_TIMEZONE_DEFAULT,
+          }
+        } catch (error) {
+          if (isWorkflowInterruption(error)) throw error
+          if (error instanceof ProfileConfigurationError) return { configured: false as const }
+          throw error
+        }
+      })) as { configured: true; timeZone: string } | { configured: false }
+      if (!profile.configured) {
+        await notify(
+          env,
+          step,
+          event.payload.chatId,
+          "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+          "profile-setup-required",
+        )
+        return
+      }
+      timeZone = profile.timeZone
+    }
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
+    throw error
+  }
   const expiresAt = (await step.do(
     "calendar-agent-expiry",
     async () => Date.now() + CALENDAR_INTERACTION_TTL_MS,
@@ -613,7 +646,7 @@ export async function runAgentCenteredCalendarWorkflow(
         })
       } else {
         selectedPlan = withPlanTitle(selectedPlan, restoreTitle(selectedPlan.proposal.title))
-        await writePlan(env, step, event, selectedPlan, editing, turn)
+        await writePlan(env, step, event, selectedPlan, editing, turn, timeZone)
       }
       calendarWriteOccurred = true
       if (meeting?.kind === "unverified") {
@@ -640,6 +673,7 @@ export async function runAgentCenteredCalendarWorkflow(
         responseTurn,
         meeting,
         [...emailMarkers],
+        timeZone,
       )
       return
     } catch (error) {
@@ -873,8 +907,8 @@ async function writePlan(
   plan: CalendarPlan,
   editing: boolean,
   turn: number,
+  timeZone: string,
 ): Promise<void> {
-  const timeZone = env.TIMEZONE || CALENDAR_TIMEZONE_DEFAULT
   await step.do(`calendar-agent-${editing ? "update" : "create"}-${turn}`, async () => {
     const calendar = createGoogleCalendarClient(env)
     const identity = await managedEventIdentity(event.payload.chatId, event.payload.telegramMessageId)
@@ -937,6 +971,8 @@ export interface CalendarEditContext {
   /** Original identity is retained so edits update the exact managed event. */
   original: Omit<CalendarWorkflowParams, "edit">
   resourceId: string
+  /** Timezone used to interpret the reviewed plan; profile changes apply to new requests only. */
+  timeZone: string
 }
 
 const CALENDAR_EDIT_EXPIRED =
@@ -956,6 +992,7 @@ async function confirmPlanForEditing(
   responseTurn = createConversationTurn(),
   meeting?: Extract<MeetingConfirmation, { kind: "verified" }>,
   emailMarkers?: Array<[string, string]>,
+  timeZone = CALENDAR_TIMEZONE_DEFAULT,
 ): Promise<void> {
   const router = createInteractionRouter(env.INTERACTION_ROUTER, event.payload.chatId)
   const prepared = await step.do(`calendar-agent-edit-context-${turn}`, async () => ({
@@ -976,6 +1013,7 @@ async function confirmPlanForEditing(
         messages,
         original,
         resourceId,
+        timeZone,
         ...(meeting ? { attendees: meeting.attendees } : {}),
         ...(emailMarkers?.length ? { emailMarkers } : {}),
       } satisfies CalendarEditContext,
@@ -1051,7 +1089,7 @@ export async function runCalendarEditWorkflow(
     router.editContext<CalendarEditContext>(edit.sessionId, edit.userId),
   )
   const context = loaded.context
-  if (!context || !loaded.resourceId) {
+  if (!context || !loaded.resourceId || !context.timeZone) {
     await notify(env, step, event.payload.chatId, CALENDAR_EDIT_EXPIRED, "edit-expired")
     return
   }

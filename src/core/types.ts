@@ -5,6 +5,7 @@ export interface Env {
   BUFFER_PUBLICATIONS?: DurableObjectNamespace
   MEAL_PLANNING_WORKFLOW?: Workflow
   MEAL_PLANNING_DB?: D1Database
+  APP_DB?: D1Database
   /** Public HTTPS origin for the authenticated Telegram meal-plan Mini App. */
   MINI_APP_ORIGIN?: string
   RECIPE_VIDEO_CACHE?: KVNamespace
@@ -26,9 +27,7 @@ export interface Env {
   BUFFER_CLIENT_ID?: string
   BUFFER_CLIENT_SECRET?: string
   BUFFER_REDIRECT_ORIGIN?: string
-  BUFFER_SUBSTACK_CHANNEL_ID?: string
   PROMPT_NOTES_PATH?: string
-  LINKEDIN_AUTHOR_URN: string
   DEPLOYMENT_ENV?: string
   LOG_LEVEL?: string
   ALLOW_INSECURE_LOCAL_TOKEN_FALLBACK?: string
@@ -48,12 +47,9 @@ export interface Env {
   DATA_REPO_OWNER: string
   DATA_REPO_NAME: string
   NOTION_API_KEY: string
-  NOTION_IDEAS_DATA_SOURCE_ID: string
   NOTION_FREE_TIER?: string
-  SUBSTACK_RSS_URL: string
   POSTING_CADENCE_DAYS: string
   WAIT_FOR_FEEDBACK_HOURS: string
-  TIMEZONE?: string
 }
 
 export type IdeaStatus = "raw" | "drafted" | "awaiting-feedback" | "awaiting-feedback-expired" | "finalized" | "skipped"
@@ -116,6 +112,7 @@ export interface WorkflowParams {
   source: Source
   /** Originating Telegram chat for failure notification; defaults to the operator chat. */
   chatId?: string
+  identity: { profileId: string; telegramBotId: string; ownerTelegramId: string }
 }
 
 export interface WorkflowEvent {

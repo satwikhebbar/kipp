@@ -6,7 +6,7 @@ vi.stubGlobal("fetch", mockFetch)
 import { type Env, INTERACTION_KIND, type WorkflowInteraction, type WorkflowInteractionKind } from "../core/types"
 import { createTelegramClient } from "../integrations/telegram"
 import { handleTelegramWebhook } from "../triggers/telegram-webhook"
-import { createD1TestDb, d1Count } from "./d1-test-db"
+import { createD1TestDb, createTestAppDb, d1Count } from "./d1-test-db"
 import { createFakeIdeaIngestStub } from "./helpers/idea-ingest-stub"
 
 function b64(s: string): string {
@@ -27,16 +27,15 @@ function mockEnv() {
     GITHUB_PAT: "pat",
     DATA_REPO_OWNER: "o",
     DATA_REPO_NAME: "r",
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
-    TELEGRAM_ALLOWED_USER_ID: "",
+    TELEGRAM_ALLOWED_USER_ID: "42",
+    APP_DB: createTestAppDb(),
     LINKEDIN_CLIENT_ID: "",
     LINKEDIN_CLIENT_SECRET: "",
     LINKEDIN_ACCESS_TOKEN: "",
     LINKEDIN_REFRESH_TOKEN: "",
-    LINKEDIN_AUTHOR_URN: "",
     NOTION_API_KEY: "secret",
-    NOTION_IDEAS_DATA_SOURCE_ID: "ds-1",
     NOTION_FREE_TIER: "false",
     PIPELINE_WORKFLOW: { create: vi.fn(), get: vi.fn() },
     CALENDAR_WORKFLOW: undefined as Workflow | undefined,
@@ -439,7 +438,7 @@ Idea 2`
       env as never,
     )
     expect(res.status).toBe(200)
-    const stub = env.ingestFetches.get("ingest:tg:100:5")
+    const stub = env.ingestFetches.get("ingest:ds-1:tg:100:5")
     if (!stub) throw new Error("expected Telegram ingest")
     expect(stub).toHaveBeenCalledTimes(1)
     const reqBody = JSON.parse(stub.mock.calls[0][1].body)
@@ -991,7 +990,7 @@ Idea 2`
     })
 
     const env = mockEnv() as unknown as ReturnType<typeof mockEnv>
-    env.ingestFetches.set("ingest:tg:100:13", vi.fn().mockResolvedValue(new Response("boom", { status: 500 })))
+    env.ingestFetches.set("ingest:ds-1:tg:100:13", vi.fn().mockResolvedValue(new Response("boom", { status: 500 })))
 
     const body = JSON.stringify({
       update_id: 9,

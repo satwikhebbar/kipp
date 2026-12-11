@@ -3,6 +3,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi as vitest } from "vitest"
+import { createTestAppDb } from "../__tests__/d1-test-db"
 import { workflowTimeoutError } from "../__tests__/fixtures/workflow-timeout"
 import { mealPlanSelectionCandidateToWire, mealPlanSelectionPatchToWire } from "../agent/meal-planning"
 import { deterministicWorkflowId } from "../core/edit-workflow"
@@ -345,14 +346,14 @@ function runtimeEnv(overrides: Partial<Env>): {
   const { db, d1 } = createClockedD1TestDb()
   const router = createFakeInteractionRouter()
   const env = {
-    TELEGRAM_BOT_TOKEN: "bot:token",
+    TELEGRAM_BOT_TOKEN: "123:token",
     TELEGRAM_WEBHOOK_SECRET: "my-secret",
     TELEGRAM_ALLOWED_USER_ID: "42",
     LLM_API_KEY: "key",
     LLM_PROVIDER: "deepseek",
     LLM_MODEL: "deepseek-flash",
     LLM_MAX_RETRIES: "0",
-    TIMEZONE: "Asia/Kolkata",
+    APP_DB: createTestAppDb({ userId: overrides.TELEGRAM_ALLOWED_USER_ID ?? "42" }),
     INTERACTION_ROUTER: router.namespace,
     MEAL_PLANNING_DB: d1,
     PIPELINE_WORKFLOW: {} as never,
@@ -682,7 +683,12 @@ describe("agent-centered meal-planning Telegram integration", () => {
     await handleTelegramWebhook(message("/mealplan this week"), env)
     await startedWorkflowRun(wf, env).run
     const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
-    if (reason === "timezone-changed") env.TIMEZONE = "Europe/London"
+    if (reason === "timezone-changed")
+      env.APP_DB?.prepare(
+        "UPDATE user_profile SET timezone = 'Europe/London', revision = revision + 1 WHERE singleton_key = 'primary'",
+      )
+        .bind()
+        .run()
     else
       db.prepare(
         "UPDATE meal_profile SET schedule_json = json_set(schedule_json, '$.days', json('[]')) WHERE chat_id = '100'",
@@ -735,9 +741,13 @@ describe("agent-centered meal-planning Telegram integration", () => {
 
     mockGenerate.mockClear()
     const step = liveStep()
-    step.do.mockRejectedValue(new Error("D1 unavailable after durable retries"))
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") return fn()
+      throw new Error("D1 unavailable after durable retries")
+    })
     await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("D1 unavailable")
     expect(step.do.mock.calls.map(([name]) => name)).toEqual([
+      "meal-planning-time-zone",
       "meal-retry-load-profile-0",
       "meal-retry-settle-rejection",
     ])
@@ -750,6 +760,87 @@ describe("agent-centered meal-planning Telegram integration", () => {
     await waitForMessageText(network, "I couldn't start the retry. Run /mealplan", failure)
     expect(wf.created).toHaveLength(2)
     expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("settles a retry when the checkpointed timezone profile read fails", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+    mockGenerate.mockClear()
+
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") throw new Error("APP_DB unavailable after durable retries")
+      return fn()
+    })
+    await startedWorkflowRun(wf, env, step).run
+
+    expect(step.do.mock.calls.map(([name]) => name)).toEqual([
+      "meal-planning-time-zone",
+      "meal-retry-settle-rejection",
+      "meal-retry-notify-rejection",
+    ])
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("start-failed")
+    await waitForMessageText(network, "I couldn't start the retry. Run /mealplan")
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("sends profile setup guidance when a fresh command cannot load the owner profile", async () => {
+    const { env, network } = runtimeEnv({ APP_DB: undefined })
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    const step = liveStep()
+    await startedWorkflowRun(wf, env, step).run
+
+    await waitForMessageText(network, "Kipp profile setup is incomplete")
+    expect(step.do.mock.calls.map(([name]) => name)).toEqual([
+      "meal-planning-time-zone",
+      "meal-planning-profile-setup-required",
+    ])
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("sends profile setup guidance when the timezone checkpoint replays an unconfigured outcome", async () => {
+    const { env, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") return { configured: false }
+      return fn()
+    })
+
+    await startedWorkflowRun(wf, env, step).run
+
+    await waitForMessageText(network, "Kipp profile setup is incomplete")
+    expect(mockGenerate).not.toHaveBeenCalled()
+  })
+
+  it("rethrows workflow interruptions from the checkpointed timezone profile read", async () => {
+    const { env, db, network } = runtimeEnv({})
+    const wf = mealWorkflowBinding()
+    env.MEAL_PLANNING_WORKFLOW = wf as never
+    queueExhaustion()
+    await handleTelegramWebhook(message("/mealplan this week"), env)
+    await startedWorkflowRun(wf, env).run
+    const token = callbackToken(network, await waitForMessageText(network, "You can retry the same request."))
+    await handleTelegramWebhook(callback(token), env)
+
+    const step = liveStep()
+    step.do.mockImplementation(async (name, fn) => {
+      if (name === "meal-planning-time-zone") throw new Error("Aborting engine: User called pause")
+      return fn()
+    })
+    await expect(startedWorkflowRun(wf, env, step).run).rejects.toThrow("Aborting engine: User called pause")
+    expect(step.do.mock.calls.map(([name]) => name)).toEqual(["meal-planning-time-zone"])
+    expect(d1Scalar(db, "SELECT state FROM meal_plan_retry WHERE chat_id = '100'")).toBe("pending")
   })
 
   it("settles an admitted retry and releases its lease when every admission checkpoint is lost", async () => {
@@ -1419,16 +1510,15 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       script: outputFiles[0].text,
       compatibilityDate: "2026-07-08",
       bindings: {
-        TELEGRAM_BOT_TOKEN: "test",
+        TELEGRAM_BOT_TOKEN: "123:test",
         TELEGRAM_ALLOWED_USER_ID: "42",
-        TIMEZONE: "Asia/Kolkata",
         LOG_LEVEL: "error",
         LLM_MAX_RETRIES: "0",
         PROBE_RECOVERING: "",
       },
       workflows: { MEAL_PLANNING_WORKFLOW: { name: "meal-recovery", className: "MealProbe" } },
       durableObjects: { INTERACTION_ROUTER: { className: "InteractionRouterDO", useSQLite: true } },
-      d1Databases: { MEAL_PLANNING_DB: "meal-db" },
+      d1Databases: { MEAL_PLANNING_DB: "meal-db", APP_DB: "kipp-app" },
       d1Persist: join(persistence, "d1"),
       workflowsPersist: join(persistence, "workflows"),
       durableObjectsPersist: join(persistence, "router"),
@@ -1504,6 +1594,22 @@ describe("meal edit recovery in the actual Workflow runtime", () => {
       for (const file of (await readdir("migrations")).filter((name) => name.endsWith(".sql")).sort()) {
         await d1.exec((await readFile(join("migrations", file), "utf8")).replace(/--[^\n]*/g, "").replace(/\n/g, " "))
       }
+      const appDb = (await (runtime as unknown as { getD1Database(name: string): Promise<D1Database> }).getD1Database(
+        "APP_DB",
+      )) as unknown as D1Database
+      await appDb
+        .prepare(
+          (await readFile("app-migrations/0001_user_profile.sql", "utf8"))
+            .replace(/--[^\n]*/g, " ")
+            .replace(/\n/g, " "),
+        )
+        .run()
+      await appDb
+        .prepare(
+          "INSERT OR IGNORE INTO user_profile VALUES ('primary','profile-meal','123','42',?, 'Asia/Kolkata', ?, 1, ?, ?)",
+        )
+        .bind(JSON.stringify({ version: 1 }), JSON.stringify({ version: 1 }), Date.now(), Date.now())
+        .run()
       expect((await runtime.dispatchFetch("http://probe/generate")).ok).toBe(true)
       await waitFor(async () => (await status("generation")) === "complete")
       expect((await state()).active.plan.currentVersion).toBe(1)

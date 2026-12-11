@@ -1,11 +1,71 @@
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers"
 import { afterEach, expect, it, vi } from "vitest"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import type { Env } from "../core/types"
 import { createTelegramClient } from "../integrations/telegram"
+import { runNotesWorkflow } from "../notes/runner"
+import type { NotesWorkflowParams } from "../notes/types"
 import { handleTelegramWebhook } from "../triggers/telegram-webhook"
+import { createTestAppDb } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 
 afterEach(() => vi.unstubAllGlobals())
+
+it("stops a Notes workflow when its profile identity is absent or incomplete", async () => {
+  const h = envFixture()
+  const payload = {
+    chatId: "100",
+    userId: "42",
+    requestText: "A thought",
+    telegramMessageId: 10,
+    receivedAtMs: Date.now(),
+  }
+
+  for (const profileIdentity of [undefined, {}, { profileId: "profile-test" }]) {
+    const stepNames: string[] = []
+    const step = {
+      do: async (name: string, _options: unknown, fn: () => Promise<unknown>) => {
+        stepNames.push(name)
+        return fn()
+      },
+    } as unknown as WorkflowStep
+    await runNotesWorkflow(
+      h.env,
+      { payload: { ...payload, profileIdentity } } as WorkflowEvent<NotesWorkflowParams>,
+      step,
+    )
+    expect(stepNames).toEqual(["notes-profile-identity"])
+  }
+})
+
+it("guides the operator when the Notes profile is not configured", async () => {
+  const h = envFixture()
+  h.env.APP_DB = undefined as never
+  const stepNames: string[] = []
+  const step = {
+    do: async (name: string, _options: unknown, fn: () => Promise<unknown>) => {
+      stepNames.push(name)
+      return fn()
+    },
+  } as unknown as WorkflowStep
+  await runNotesWorkflow(
+    h.env,
+    {
+      payload: {
+        chatId: "100",
+        userId: "42",
+        requestText: "A thought",
+        receivedAtMs: Date.now(),
+        profileIdentity: { profileId: "profile", telegramBotId: "123", ownerTelegramId: "42" },
+      },
+    } as WorkflowEvent<NotesWorkflowParams>,
+    step,
+  )
+  expect(stepNames).toEqual(["notes-profile-identity", "notes-profile-setup-needed"])
+  expect(h.requests.at(-1)).toMatchObject({
+    text: expect.stringContaining("Kipp profile setup is incomplete"),
+  })
+})
 
 function envFixture() {
   const ids = new Set<string>()
@@ -16,9 +76,10 @@ function envFixture() {
   const sendEvent = vi.fn(async (_event: unknown) => {})
   const fixture = sqliteInteractionRouter()
   const env = {
-    TELEGRAM_BOT_TOKEN: "test",
+    TELEGRAM_BOT_TOKEN: "123:test",
     TELEGRAM_WEBHOOK_SECRET: "test",
     TELEGRAM_ALLOWED_USER_ID: "42",
+    APP_DB: createTestAppDb(),
     BUFFER_PUBLICATIONS: {},
     INTERACTION_ROUTER: fixture.namespace,
     NOTES_WORKFLOW: {

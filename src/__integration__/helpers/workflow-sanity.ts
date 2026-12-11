@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -17,7 +17,11 @@ export const SANITY_LIMITS = {
 
 type TelegramMessage = ReturnType<ReturnType<typeof createFakeNetwork>["getState"]>["telegramMessages"][number]
 type NodeRequest = { url: string; method: string; text(): Promise<string> }
-type Runtime = { dispatchFetch(url: string, init?: RequestInit): Promise<Response>; dispose(): Promise<void> }
+type Runtime = {
+  dispatchFetch(url: string, init?: RequestInit): Promise<Response>
+  dispose(): Promise<void>
+  getD1Database(name: string): Promise<D1Database>
+}
 
 // These controls and observers exist only in the test bundle, never in src/index.ts.
 const entry = `
@@ -112,6 +116,7 @@ export async function createWorkflowSanity(options: {
   skipBufferGrant?: boolean
   userTurnLimit?: number
   timeZone?: string | null
+  bufferChannelId?: string | null
   bufferResult?: (input: WireBody) => WireBody
   notesRouterFault?: "resolve" | "ack"
   loseNotesSubmitCheckpoint?: boolean
@@ -180,13 +185,17 @@ export async function createWorkflowSanity(options: {
     compatibilityDate: "2026-07-08",
     log: new Log(LogLevel.ERROR),
     ...(persistence
-      ? { workflowsPersist: join(persistence, "workflows"), durableObjectsPersist: join(persistence, "objects") }
+      ? {
+          workflowsPersist: join(persistence, "workflows"),
+          durableObjectsPersist: join(persistence, "objects"),
+          d1Persist: join(persistence, "d1"),
+        }
       : {}),
     bindings: {
       ...(options.notesWritingRetries !== undefined
         ? { SANITY_NOTES_WRITING_RETRIES: options.notesWritingRetries }
         : {}),
-      TELEGRAM_BOT_TOKEN: "synthetic:bot",
+      TELEGRAM_BOT_TOKEN: "123:synthetic",
       TELEGRAM_WEBHOOK_SECRET: "sanity-secret",
       TELEGRAM_ALLOWED_USER_ID: "42",
       LLM_PROVIDER: "deepseek",
@@ -194,21 +203,18 @@ export async function createWorkflowSanity(options: {
       LLM_API_KEY: "intercepted-model-token",
       OPENROUTER_API_KEY: "intercepted-openrouter-token",
       LLM_MAX_RETRIES: "0",
-      ...(options.timeZone !== null ? { TIMEZONE: options.timeZone ?? "Asia/Kolkata" } : {}),
       WAIT_FOR_FEEDBACK_HOURS: "12",
       GITHUB_PAT: "synthetic",
       DATA_REPO_OWNER: "test",
       DATA_REPO_NAME: "test",
       NOTION_API_KEY: "synthetic",
-      NOTION_IDEAS_DATA_SOURCE_ID: "test",
-      LINKEDIN_AUTHOR_URN: "urn:li:person:synthetic",
       BUFFER_CLIENT_ID: "synthetic-buffer-client",
       BUFFER_CLIENT_SECRET: "synthetic-buffer-secret",
       BUFFER_REDIRECT_ORIGIN: "https://kipp.test",
-      BUFFER_SUBSTACK_CHANNEL_ID: "buffer-channel",
       TOKEN_ENCRYPTION_KEY_IDS: "sanity",
       TOKEN_ENCRYPTION_KEY_sanity: Buffer.alloc(32, 7).toString("base64url"),
     },
+    d1Databases: { APP_DB: "kipp-app-sanity" },
     workflows: {
       PIPELINE_WORKFLOW: { name: "sanity-linkedin", className: "LinkedInProbe" },
       CALENDAR_WORKFLOW: { name: "sanity-calendar", className: "CalendarProbe" },
@@ -394,6 +400,42 @@ export async function createWorkflowSanity(options: {
     },
   }
   let runtime: Runtime = new Miniflare(runtimeOptions)
+  const initializeProfileDb = async () => {
+    const db = await runtime.getD1Database("APP_DB")
+    await db
+      .prepare(
+        (await readFile("app-migrations/0001_user_profile.sql", "utf8")).replace(/--[^\n]*/g, " ").replace(/\n/g, " "),
+      )
+      .run()
+    await db
+      .prepare(`INSERT OR IGNORE INTO user_profile (singleton_key, user_id, telegram_bot_id, telegram_user_id, destinations_json, timezone, sources_json, revision, created_at, updated_at)
+      VALUES ('primary', 'profile-sanity', '123', '42', ?, ?, ?, 1, ?, ?)`)
+      .bind(
+        JSON.stringify({
+          version: 1,
+          linkedin: { authorUrn: "urn:li:person:synthetic" },
+          ...(options.bufferChannelId === null
+            ? {}
+            : { buffer: { substackChannelId: options.bufferChannelId ?? "buffer-channel" } }),
+        }),
+        options.timeZone === null ? null : (options.timeZone ?? "Asia/Kolkata"),
+        JSON.stringify({
+          version: 1,
+          substack: { rssUrl: "https://test.substack.com/feed" },
+          notion: { ideasDataSourceId: "test" },
+        }),
+        Date.now(),
+        Date.now(),
+      )
+      .run()
+  }
+  try {
+    await initializeProfileDb()
+  } catch (error) {
+    await runtime.dispose()
+    if (persistence) await rm(persistence, { recursive: true, force: true })
+    throw error
+  }
   const timer = setTimeout(
     () => abort.abort(new Error("Scenario wall-clock budget exceeded")),
     Math.max(0, deadline - Date.now()),
@@ -467,12 +509,40 @@ export async function createWorkflowSanity(options: {
       if (!persistence) throw new Error("Persistent runtime was not requested")
       await runtime.dispose()
       runtime = new Miniflare(runtimeOptions)
+      await initializeProfileDb()
     },
     setBufferGrant: async (nearExpiry = false, accountId = "buffer-account") => {
       const response = await runtime.dispatchFetch(
         `https://kipp.test/__test/buffer-grant?nearExpiry=${nearExpiry}&account=${encodeURIComponent(accountId)}`,
       )
       if (!response.ok) throw new Error("Could not update synthetic Buffer grant")
+    },
+    setLinkedInAuthorUrn: async (authorUrn: string) => {
+      const db = await runtime.getD1Database("APP_DB")
+      await db
+        .prepare("UPDATE user_profile SET destinations_json = ? WHERE singleton_key = 'primary'")
+        .bind(
+          JSON.stringify({
+            version: 1,
+            linkedin: { authorUrn },
+            buffer: { substackChannelId: "buffer-channel" },
+          }),
+        )
+        .run()
+    },
+    setBufferChannelId: async (channelId: string) => {
+      const db = await runtime.getD1Database("APP_DB")
+      const row = await db
+        .prepare("SELECT destinations_json FROM user_profile WHERE singleton_key = 'primary'")
+        .first<{ destinations_json: string }>()
+      const destinations = JSON.parse(row?.destinations_json ?? "{}") as Record<string, unknown>
+      destinations.buffer = { substackChannelId: channelId }
+      await db
+        .prepare(
+          "UPDATE user_profile SET destinations_json = ?, revision = revision + 1 WHERE singleton_key = 'primary'",
+        )
+        .bind(JSON.stringify(destinations))
+        .run()
     },
     until,
     update,

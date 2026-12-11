@@ -10,6 +10,7 @@ import { computeVersionCost, formatCostLine } from "../core/cost"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { localDateAt } from "../core/time"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowInteractionKind } from "../core/types"
+import { ProfileConfigurationError, requireUserProfile } from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { createTelegramClient } from "../integrations/telegram"
 import { createToolProvider, type ToolConversationMessage, type ToolProviderRequestEvent } from "../providers"
@@ -434,13 +435,47 @@ export async function runAgentCenteredMealPlanningWorkflow(
 ): Promise<void> {
   logRuntime(env, { workflow: event.instanceId, event: "meal-planning-workflow-run", outcome: "started" })
   const store = createStore(env)
-  const timezone = env.TIMEZONE || MEAL_PLANNING_TIMEZONE_DEFAULT
+  const retryIdentity = event.payload.retry?.identity
+  let timezone: string
+  try {
+    const profile = (await step.do("meal-planning-time-zone", async () => {
+      try {
+        return {
+          configured: true as const,
+          timezone: (await requireUserProfile(env)).timezone || MEAL_PLANNING_TIMEZONE_DEFAULT,
+        }
+      } catch (error) {
+        if (isWorkflowInterruption(error)) throw error
+        if (error instanceof ProfileConfigurationError) return { configured: false as const }
+        throw error
+      }
+    })) as { configured: true; timezone: string } | { configured: false }
+    if (!profile.configured) {
+      if (retryIdentity) {
+        await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
+      } else {
+        await notify(
+          env,
+          step,
+          event.payload.chatId,
+          "Kipp profile setup is incomplete. Please contact the operator to configure it, then try again.",
+          "meal-planning-profile-setup-required",
+        )
+      }
+      return
+    }
+    timezone = profile.timezone
+  } catch (error) {
+    if (isWorkflowInterruption(error)) throw error
+    if (!retryIdentity) throw error
+    await settleMealRetryRejection(env, step, store, retryIdentity, event.payload.chatId, "start-failed")
+    return
+  }
 
   const admission = await prepareMealGeneration(env, step, event, store, timezone)
   if (!admission) return
   const { profile, week, cutoff } = admission
   const generationId = event.instanceId
-  const retryIdentity = event.payload.retry?.identity
   let generationFinished = false
   try {
     if (retryIdentity) {
@@ -586,6 +621,21 @@ export async function runAgentCenteredMealPlanningWorkflow(
   }
 }
 
+/** Settles an owned meal Retry and sends the existing recovery guidance. */
+async function settleMealRetryRejection(
+  env: Env,
+  step: WorkflowStep,
+  store: MealPlanningStore,
+  identity: NonNullable<MealPlanningWorkflowParams["retry"]>["identity"],
+  chatId: string,
+  rejection: MealRetryOutcome,
+): Promise<void> {
+  if (rejection === "stale" || rejection === "used") return
+  const outcome = await stepDo(step, "meal-retry-settle-rejection", () => store.rejectMealRetry(identity, rejection))
+  if (outcome !== "stale" && outcome !== "used")
+    await notify(env, step, chatId, mealRetryNotice(outcome), "meal-retry-notify-rejection")
+}
+
 /** Applies admission and current household validation before any provider calls. */
 async function prepareMealGeneration(
   env: Env,
@@ -661,10 +711,7 @@ async function prepareMealGeneration(
       failureCategory: "transport",
     })
   }
-  if (rejection === "stale" || rejection === "used") return null
-  const outcome = await stepDo(step, "meal-retry-settle-rejection", () => store.rejectMealRetry(identity, rejection))
-  if (outcome !== "stale" && outcome !== "used")
-    await notify(env, step, chatId, mealRetryNotice(outcome), "meal-retry-notify-rejection")
+  await settleMealRetryRejection(env, step, store, identity, chatId, rejection)
   return null
 }
 

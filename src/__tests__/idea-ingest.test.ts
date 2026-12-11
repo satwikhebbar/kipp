@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { claimInstanceId, IdeaIngestDO, WORKFLOW_REPAIR_COOLDOWN_MS } from "../core/idea-ingest"
+import { createTestAppDb } from "./d1-test-db"
 
 const NOTION_DS = "ds-1"
 
@@ -11,20 +12,24 @@ interface FakeWorkflowInstance {
 function fakeNotionPages() {
   const pages = new Map<
     string,
-    { page: Record<string, unknown>; markdown: string; kippId: number; idempotencyKey?: string }
+    { page: Record<string, unknown>; markdown: string; kippId: number; dataSourceId: string; idempotencyKey?: string }
   >()
+  const writes: string[] = []
   let nextKippId = 1
 
   const fetchStub = vi.fn(async (url: RequestInfo | URL, opts?: RequestInit) => {
     const urlStr = typeof url === "string" ? url : url instanceof URL ? url.href : url.url
-    if (urlStr === `https://api.notion.com/v1/data_sources/${NOTION_DS}/query`) {
+    const querySource = urlStr.match(/^https:\/\/api\.notion\.com\/v1\/data_sources\/([^/]+)\/query$/)?.[1]
+    if (querySource) {
       const body = JSON.parse(opts?.body as string) as {
         filter?: { property: string; rich_text?: { equals?: string } }
       }
       const key = body.filter?.property === "Idempotency Key" ? body.filter.rich_text?.equals : undefined
       const results = key
-        ? [...pages.values()].filter((p) => p.idempotencyKey === key).map((p) => p.page)
-        : [...pages.values()].map((p) => p.page)
+        ? [...pages.values()]
+            .filter((p) => p.dataSourceId === querySource && p.idempotencyKey === key)
+            .map((p) => p.page)
+        : [...pages.values()].filter((p) => p.dataSourceId === querySource).map((p) => p.page)
       return respond({ object: "list", results, has_more: false, next_cursor: null })
     }
     if (urlStr === "https://api.notion.com/v1/pages" && opts?.method === "POST") {
@@ -35,10 +40,13 @@ function fakeNotionPages() {
           Status?: { status?: { name: string } }
         }
         markdown: string
+        parent: { data_source_id: string }
       }
+      writes.push(body.parent.data_source_id)
       const id = `page_${pages.size + 1}`
       pages.set(id, {
         kippId: nextKippId,
+        dataSourceId: body.parent.data_source_id,
         idempotencyKey: body.properties["Idempotency Key"]?.rich_text?.[0]?.text?.content,
         markdown: body.markdown,
         page: {
@@ -79,7 +87,7 @@ function fakeNotionPages() {
     throw new Error(`Unexpected notion fetch: ${opts?.method ?? "GET"} ${urlStr}`)
   })
 
-  return { fetchStub, pages }
+  return { fetchStub, pages, writes }
 }
 
 function respond(body: unknown, status = 200) {
@@ -97,6 +105,22 @@ function makeHarness() {
   const storage = new Map<string, Map<string, unknown>>()
   const workflows = new Map<string, FakeWorkflowInstance>()
   const notion = fakeNotionPages()
+  let changeSourceAfterProfileRead: string | null = null
+  const appDb = createTestAppDb({
+    afterProfileRead(db) {
+      if (!changeSourceAfterProfileRead) return
+      const sourceId = changeSourceAfterProfileRead
+      changeSourceAfterProfileRead = null
+      const row = db.prepare("SELECT sources_json FROM user_profile WHERE singleton_key = 'primary'").get() as {
+        sources_json: string
+      }
+      const sources = JSON.parse(row.sources_json) as { notion: { ideasDataSourceId: string } }
+      sources.notion.ideasDataSourceId = sourceId
+      db.prepare("UPDATE user_profile SET sources_json = ? WHERE singleton_key = 'primary'").run(
+        JSON.stringify(sources),
+      )
+    },
+  })
 
   const doStorage = (name: string) => {
     let store = storage.get(name)
@@ -119,7 +143,9 @@ function makeHarness() {
     }
     const env = {
       NOTION_API_KEY: "secret",
-      NOTION_IDEAS_DATA_SOURCE_ID: NOTION_DS,
+      TELEGRAM_BOT_TOKEN: "123:token",
+      TELEGRAM_ALLOWED_USER_ID: "42",
+      APP_DB: appDb,
       NOTION_FREE_TIER: "false",
       IDEA_INGEST: {
         idFromName: (n: string) => ({ name: n }),
@@ -151,25 +177,67 @@ function makeHarness() {
     return new IdeaIngestDO(ctx as never, env as never).fetch(new Request(url, { ...init }))
   }
 
-  function ingest(key: string, body: string, startWorkflow?: boolean) {
-    return doFetch(`ingest:${key}`, "http://ingest/ingest", {
+  function ingestRaw(key: string, payload: Record<string, unknown>) {
+    return doFetch(`ingest:${NOTION_DS}:${key}`, "http://ingest/ingest", {
       method: "POST",
-      body: JSON.stringify({
-        key,
-        idea: { status: "raw", source: "telegram", body, chatId: "100" },
-        startWorkflow,
-      }),
+      body: JSON.stringify(payload),
     })
   }
 
-  function start(pageId: string, ideaId: string) {
+  function ingest(key: string, body: string, startWorkflow?: boolean) {
+    return ingestRaw(key, {
+      key,
+      sourceDataSourceId: NOTION_DS,
+      idea: { status: "raw", source: "telegram", body, chatId: "100" },
+      startWorkflow,
+    })
+  }
+
+  function startRaw(pageId: string, body: Record<string, unknown>) {
     return doFetch(`claim:${pageId}`, "http://ingest/start", {
       method: "POST",
-      body: JSON.stringify({ pageId, ideaId, source: "telegram" }),
+      body: JSON.stringify(body),
     })
   }
 
-  return { storage, workflows, notion, ingest, start }
+  function start(
+    pageId: string,
+    ideaId: string,
+    identity: unknown = {
+      profileId: "profile-test",
+      telegramBotId: "123",
+      ownerTelegramId: "42",
+    },
+  ) {
+    return startRaw(pageId, { pageId, ideaId, source: "telegram", identity })
+  }
+
+  async function setDataSource(sourceId: string) {
+    const row = await appDb
+      .prepare("SELECT sources_json FROM user_profile WHERE singleton_key = 'primary'")
+      .bind()
+      .first<{ sources_json: string }>()
+    const sources = JSON.parse(row?.sources_json ?? "{}") as { notion: { ideasDataSourceId: string } }
+    sources.notion.ideasDataSourceId = sourceId
+    await appDb
+      .prepare("UPDATE user_profile SET sources_json = ? WHERE singleton_key = 'primary'")
+      .bind(JSON.stringify(sources))
+      .run()
+  }
+
+  return {
+    storage,
+    workflows,
+    notion,
+    ingest,
+    ingestRaw,
+    start,
+    startRaw,
+    setDataSource,
+    changeSourceAfterNextProfileRead(sourceId: string) {
+      changeSourceAfterProfileRead = sourceId
+    },
+  }
 }
 
 afterEach(() => {
@@ -177,6 +245,68 @@ afterEach(() => {
 })
 
 describe("IdeaIngestDO", () => {
+  it("rejects absent or empty reserved Notion source IDs before contacting Notion", async () => {
+    const harness = makeHarness()
+    vi.stubGlobal("fetch", harness.notion.fetchStub)
+    const base = { idea: { status: "raw", source: "telegram", body: "Unbound idea", chatId: "100" } }
+
+    const absent = await harness.ingestRaw("missing-source", { ...base, key: "missing-source" })
+    const empty = await harness.ingestRaw("empty-source", {
+      ...base,
+      key: "empty-source",
+      sourceDataSourceId: "",
+    })
+
+    expect(absent.status).toBe(400)
+    expect(empty.status).toBe(400)
+    expect(harness.notion.fetchStub).not.toHaveBeenCalled()
+    expect(harness.notion.writes).toEqual([])
+  })
+
+  it("rejects missing and partial workflow identity, and accepts only a complete matching binding", async () => {
+    const harness = makeHarness()
+
+    expect((await harness.startRaw("page-no-identity", { pageId: "page-no-identity", ideaId: "1" })).status).toBe(400)
+    expect((await harness.start("page-empty-identity", "1", {})).status).toBe(400)
+    expect((await harness.start("page-partial-identity", "1", { profileId: "profile-test" })).status).toBe(400)
+    expect(
+      (
+        await harness.start("page-mismatched-identity", "1", {
+          profileId: "other-profile",
+          telegramBotId: "123",
+          ownerTelegramId: "42",
+        })
+      ).status,
+    ).toBe(403)
+    expect(harness.workflows.size).toBe(0)
+
+    const valid = await harness.start("page-valid-identity", "1")
+    expect(valid.status).toBe(200)
+    expect(harness.workflows.size).toBe(1)
+  })
+
+  it("rejects a source change between profile reads and retries against the original source without stale reuse", async () => {
+    const harness = makeHarness()
+    vi.stubGlobal("fetch", harness.notion.fetchStub)
+    harness.changeSourceAfterNextProfileRead("ds-2")
+
+    const raced = await harness.ingest("tg:source-race", "Source-bound idea")
+    expect(raced.status).toBe(409)
+    expect(harness.notion.fetchStub).not.toHaveBeenCalled()
+    expect(harness.notion.writes).toEqual([])
+
+    await harness.setDataSource(NOTION_DS)
+    const retry = await harness.ingest("tg:source-race", "Source-bound idea")
+    expect(retry.status).toBe(200)
+    const retryBody = (await retry.json()) as { pageId: string }
+    expect(harness.notion.writes).toEqual([NOTION_DS])
+
+    const duplicate = await harness.ingest("tg:source-race", "Source-bound idea duplicate")
+    expect(duplicate.status).toBe(200)
+    await expect(duplicate.json()).resolves.toMatchObject({ pageId: retryBody.pageId })
+    expect(harness.notion.writes).toEqual([NOTION_DS])
+  })
+
   it("ingest creates one page and one workflow instance for a duplicate key", async () => {
     const harness = makeHarness()
     vi.stubGlobal("fetch", harness.notion.fetchStub)
