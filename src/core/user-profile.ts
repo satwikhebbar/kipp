@@ -211,7 +211,7 @@ export function validateProfileInput(value: unknown): Omit<UserProfile, "id" | "
       telegramBotId: z.string().regex(/^\d+$/),
       telegramUserId: z.string().regex(/^\d+$/),
       destinations: destinationSchema,
-      timezone: z.string().nullable().refine(timezoneIsValid, "timezone must be a valid IANA timezone"),
+      timezone: z.string().nullable().refine(timezoneIsValid, "timezone must be supported by the runtime"),
       sources: sourceSchema,
     })
     .strict()

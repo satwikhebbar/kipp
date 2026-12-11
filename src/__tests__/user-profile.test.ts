@@ -92,6 +92,7 @@ describe("user profile storage", () => {
     expect(() => validateProfileInput({ ...input(), extra: true })).toThrow()
     expect(() => validateProfileInput({ ...input(), timezone: "Mars/Olympus" })).toThrow()
     expect(validateProfileInput({ ...input(), timezone: "GMT" }).timezone).toBe("GMT")
+    expect(validateProfileInput({ ...input(), timezone: "+05:30" }).timezone).toBe("+05:30")
     expect(() =>
       validateProfileInput({ ...input(), destinations: { version: 1, linkedin: { authorUrn: "" } } }),
     ).toThrow()

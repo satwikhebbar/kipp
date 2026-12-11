@@ -14,11 +14,21 @@ describe("strict shared local time", () => {
     ["2026-01-01", "24:00", "UTC", "time"],
     ["2026-01-01", "12:00", "Not/AZone", "timeZone"],
     ["2026-01-01", "12:00", "UTC+05:30", "timeZone"],
-    ["2026-01-01", "12:00", "+05:30", "timeZone"],
     ["2026-01-01", "12:00\n", "UTC", "time"],
     ["2026-01-01", "12:00", "local", "timeZone"],
   ])("rejects invalid fields without normalization or exceptions: %s %s %s", (date, time, zone, field) => {
     expect(resolveLocalDateTime(date, time, zone)).toEqual({ kind: "invalid", field })
+  })
+
+  it("resolves and formats runtime-supported numeric UTC offsets", () => {
+    const expected = Date.parse("2026-01-01T06:30:00.000Z")
+    expect(resolveLocalDateTime("2026-01-01", "12:00", "+05:30")).toEqual({ kind: "unique", epochMs: expected })
+    expect(localDateAt(expected, "+05:30")).toBe("2026-01-01")
+    expect(localTimeAt(expected, "+05:30")).toBe("12:00")
+    expect(localDayBounds("2026-01-01", "+05:30")).toEqual({
+      timeMin: "2025-12-31T18:30:00.000Z",
+      timeMax: "2026-01-01T18:30:00.000Z",
+    })
   })
 
   it.each([

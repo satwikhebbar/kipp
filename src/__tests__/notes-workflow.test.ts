@@ -38,6 +38,35 @@ it("stops a Notes workflow when its profile identity is absent or incomplete", a
   }
 })
 
+it("guides the operator when the Notes profile is not configured", async () => {
+  const h = envFixture()
+  h.env.APP_DB = undefined as never
+  const stepNames: string[] = []
+  const step = {
+    do: async (name: string, _options: unknown, fn: () => Promise<unknown>) => {
+      stepNames.push(name)
+      return fn()
+    },
+  } as unknown as WorkflowStep
+  await runNotesWorkflow(
+    h.env,
+    {
+      payload: {
+        chatId: "100",
+        userId: "42",
+        requestText: "A thought",
+        receivedAtMs: Date.now(),
+        profileIdentity: { profileId: "profile", telegramBotId: "123", ownerTelegramId: "42" },
+      },
+    } as WorkflowEvent<NotesWorkflowParams>,
+    step,
+  )
+  expect(stepNames).toEqual(["notes-profile-identity", "notes-profile-setup-needed"])
+  expect(h.requests.at(-1)).toMatchObject({
+    text: expect.stringContaining("Kipp profile setup is incomplete"),
+  })
+})
+
 function envFixture() {
   const ids = new Set<string>()
   const create = vi.fn(async ({ id }: { id: string }) => {
