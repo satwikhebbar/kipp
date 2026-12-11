@@ -14,33 +14,30 @@ const headers = { "Cache-Control": "no-store", "Content-Type": "application/json
 const MAX_PROFILE_REQUEST_BYTES = 16_384
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers })
 
-/** Protected profile read/create/update API. POST is create-only migration; PUT is revision-checked replacement. */
-export async function handleUserProfile(request: Request, env: Env): Promise<Response> {
-  if (!(await hasSetupAccess(request, env)))
-    return reply({ error: "Profile setup requires authentication." }, HTTP_STATUS.FORBIDDEN)
-  const origin = request.headers.get("Origin")
-  if (origin && origin !== new URL(request.url).origin)
-    return reply({ error: "Cross-origin profile changes are not allowed." }, HTTP_STATUS.FORBIDDEN)
-  if (request.method === "GET") {
-    try {
-      return reply({ profile: await getUserProfile(env) })
-    } catch (error) {
-      if (error instanceof Error && error.name === "ProfileConfigurationError") {
-        try {
-          return reply({ profile: null, invalid: true, revision: await getStoredProfileRevision(env) }, HTTP_STATUS.OK)
-        } catch {
-          // Fall through to the storage-unavailable response.
-        }
+/** Read the current profile, preserving the recovery response for invalid stored profile data. */
+async function readProfile(env: Env): Promise<Response> {
+  try {
+    return reply({ profile: await getUserProfile(env) })
+  } catch (error) {
+    if (error instanceof Error && error.name === "ProfileConfigurationError") {
+      try {
+        return reply({ profile: null, invalid: true, revision: await getStoredProfileRevision(env) })
+      } catch {
+        // Fall through to the storage-unavailable response.
       }
-      return reply({ error: "Profile storage is unavailable." }, HTTP_STATUS.SERVICE_UNAVAILABLE)
     }
+    return reply({ error: "Profile storage is unavailable." }, HTTP_STATUS.SERVICE_UNAVAILABLE)
   }
+}
+
+/** Parse a bounded JSON request body, returning an HTTP error response when it is invalid. */
+async function readProfileRequestBody(request: Request): Promise<Record<string, unknown> | Response> {
   if (!request.headers.get("Content-Type")?.toLowerCase().startsWith("application/json"))
     return reply({ error: "Send profile data as application/json." }, HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE)
   const length = Number(request.headers.get("Content-Length") ?? 0)
   if (length > MAX_PROFILE_REQUEST_BYTES)
     return reply({ error: "Profile request is too large." }, HTTP_STATUS.PAYLOAD_TOO_LARGE)
-  let body: Record<string, unknown>
+
   try {
     const reader = request.body?.getReader()
     if (!reader) return reply({ error: "Profile request must contain valid, bounded JSON." }, HTTP_STATUS.BAD_REQUEST)
@@ -64,10 +61,17 @@ export async function handleUserProfile(request: Request, env: Env): Promise<Res
     }
     const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes))
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("JSON body must be an object")
-    body = parsed as Record<string, unknown>
+    return parsed as Record<string, unknown>
   } catch {
     return reply({ error: "Profile request must contain valid, bounded JSON." }, HTTP_STATUS.BAD_REQUEST)
   }
+}
+
+/** Validate and persist a profile create or revision-checked replacement request. */
+async function writeProfile(request: Request, env: Env): Promise<Response> {
+  const body = await readProfileRequestBody(request)
+  if (body instanceof Response) return body
+
   try {
     const { operation, expectedRevision, ...data } = body
     const input = validateProfileInput(data)
@@ -104,4 +108,15 @@ export async function handleUserProfile(request: Request, env: Env): Promise<Res
       validationError ? HTTP_STATUS.BAD_REQUEST : HTTP_STATUS.SERVICE_UNAVAILABLE,
     )
   }
+}
+
+/** Protected profile read/create/update API. POST is create-only migration; PUT is revision-checked replacement. */
+export async function handleUserProfile(request: Request, env: Env): Promise<Response> {
+  if (!(await hasSetupAccess(request, env)))
+    return reply({ error: "Profile setup requires authentication." }, HTTP_STATUS.FORBIDDEN)
+  const origin = request.headers.get("Origin")
+  if (origin && origin !== new URL(request.url).origin)
+    return reply({ error: "Cross-origin profile changes are not allowed." }, HTTP_STATUS.FORBIDDEN)
+  if (request.method === "GET") return readProfile(env)
+  return writeProfile(request, env)
 }
