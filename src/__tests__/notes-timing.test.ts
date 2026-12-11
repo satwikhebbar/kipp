@@ -148,7 +148,15 @@ it.each([
   })
 })
 
-it.each(["GMT", "IST", "+05:30"])("uses profile-supported timezone alias %s for Notes defaults", (zone) => {
+it.each([
+  "GMT",
+  "IST",
+  "+05",
+  "+0500",
+  "+05:00",
+  "+0530",
+  "+05:30",
+])("uses profile-supported timezone alias %s for Notes defaults", (zone) => {
   const result = resolveNoteTiming(schedule("2027-01-02", "12:00"), null, receipt, zone, now)
   expect(result).toMatchObject({ kind: "ready", timing: { kind: "schedule", timeZone: zone } })
 })

@@ -20,15 +20,18 @@ describe("strict shared local time", () => {
     expect(resolveLocalDateTime(date, time, zone)).toEqual({ kind: "invalid", field })
   })
 
-  it("resolves and formats runtime-supported numeric UTC offsets", () => {
-    const expected = Date.parse("2026-01-01T06:30:00.000Z")
-    expect(resolveLocalDateTime("2026-01-01", "12:00", "+05:30")).toEqual({ kind: "unique", epochMs: expected })
-    expect(localDateAt(expected, "+05:30")).toBe("2026-01-01")
-    expect(localTimeAt(expected, "+05:30")).toBe("12:00")
-    expect(localDayBounds("2026-01-01", "+05:30")).toEqual({
-      timeMin: "2025-12-31T18:30:00.000Z",
-      timeMax: "2026-01-01T18:30:00.000Z",
-    })
+  it.each([
+    ["+05", "2026-01-01T07:00:00.000Z", "2025-12-31T19:00:00.000Z", "2026-01-01T19:00:00.000Z"],
+    ["+0500", "2026-01-01T07:00:00.000Z", "2025-12-31T19:00:00.000Z", "2026-01-01T19:00:00.000Z"],
+    ["+05:00", "2026-01-01T07:00:00.000Z", "2025-12-31T19:00:00.000Z", "2026-01-01T19:00:00.000Z"],
+    ["+0530", "2026-01-01T06:30:00.000Z", "2025-12-31T18:30:00.000Z", "2026-01-01T18:30:00.000Z"],
+    ["+05:30", "2026-01-01T06:30:00.000Z", "2025-12-31T18:30:00.000Z", "2026-01-01T18:30:00.000Z"],
+  ])("resolves and formats runtime-supported numeric UTC offset %s", (zone, expected, timeMin, timeMax) => {
+    const expectedMs = Date.parse(expected)
+    expect(resolveLocalDateTime("2026-01-01", "12:00", zone)).toEqual({ kind: "unique", epochMs: expectedMs })
+    expect(localDateAt(expectedMs, zone)).toBe("2026-01-01")
+    expect(localTimeAt(expectedMs, zone)).toBe("12:00")
+    expect(localDayBounds("2026-01-01", zone)).toEqual({ timeMin, timeMax })
   })
 
   it.each([
