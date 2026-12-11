@@ -15,18 +15,54 @@ behavior. If one scenario covers several changes, run it once.
 | Shared provider adapters, model selection, routing, or tool-call parsing | Trace the affected callers and use the rows above to select one representative case per changed provider or request path. |
 | Docs, test discovery, or persistence changes that preserve model inputs and outputs | Use the relevant deterministic checks. Record `Not applicable` for live verification if the handoff asks for it. |
 
+## Scenario IDs
+
+Use these IDs in TARS handoffs. Keep each ID tied to the same behavior when
+a test title changes. When adding a live scenario, define its ID and selector
+here. Use an exact, unique selector and confirm the scenario executed.
+
+- **Meal planning.** Use `meal:<case-code>` with the existing case code in the
+  title, preserving its case and any slash. For example, use `meal:R06` for
+  `R06:` and `meal:R01/R04` for the combined `R01/R04:` case.
+- **Workflow sanity.** Use `workflow-sanity:linkedin`,
+  `workflow-sanity:calendar`, `workflow-sanity:notes`,
+  `workflow-sanity:notes-scheduled`, and `workflow-sanity:notes-relative`.
+  Their selectors are `linkedin$`, `calendar$`, `notes$`, `notes scheduled$`,
+  and `notes relative$`, respectively.
+
+| ID | Case name |
+| --- | --- |
+| `calendar-native:virtual-guest-clarification` | preserves the virtual meeting and named guest across a scheduling clarification |
+| `calendar-native:focused-clarification` | returns a focused clarification through needs_user_input |
+| `calendar-native:underspecified-recurrence` | does not invent a first date or cadence for an underspecified recurrence |
+| `calendar-native:one-off-proposal` | evaluates and authorizes an explicit one-off proposal |
+| `calendar-native:dotted-time` | preserves a dotted explicit time in the candidate |
+| `calendar-native:untimed-candidate` | submits an untimed candidate for deterministic availability selection |
+| `calendar-native:supported-recurrence` | classifies and authorizes a supported recurrence without raw RRULE input |
+| `calendar-native:ordinal-weekday` | preserves a monthly weekday as an ordinal-weekday anchor |
+| `decisions:answer-types` | answers noul, choice, and score questions in one request |
+| `decisions:batched-classification` | classifies an ordinary staple and a dried fruit in one batched call |
+| `openrouter-cost:generator` | returns a positive cost through the generator |
+| `openrouter-cost:workflow-tool-client` | returns a positive cost through the workflow tool client |
+| `substack-ideas:grounded-candidates` | extracts grounded candidates from a published RSS article |
+
 ## Author verification
 
-In the handoff's `Verification` section, record the affected behavior, selected
-scenario, exact command, result, and tested revision. Use `Passed`, `Failed`,
-`Blocked`, or `Not applicable`. Confirm that the selected scenario executed before
-recording a pass. If credentials, provider access, or a suitable scenario are
-missing, record the blocker and the deterministic evidence available.
+Record the affected behavior, scenario ID, exact command, result, and tested
+commit in `## Verification`. A `Passed` result requires evidence that the named
+scenario executed. For TARS, also include the structured `live_test_results`
+list in the handoff. Use `Not applicable` when the cumulative change requires
+no live scenario.
+
+When developer action is needed for a required check, use the TARS human-input
+flow. Describe the blocker, wait for help, record the intervention, and rerun
+the required scenario. Report the blocker and any available deterministic
+evidence if a check remains blocked.
 
 ## Reviewer check
 
-Apply the table to the submitted diff and check that the author's scenario covers
-the changed behavior. If coverage is missing, name the scenario and the behavior
-it should verify. If a live run fails, use its available logs or transcript to
-diagnose the failure, verify the correction with deterministic coverage, then run
-one targeted live confirmation.
+Apply the table to the cumulative change. List newly required scenario IDs in
+the TARS verdict and carry earlier requirements forward. Identify the scenario
+and behavior for any missing coverage, including cases the author needs to
+add or extend. Approve only after the author reports a pass for every required
+scenario on the commit under review.
