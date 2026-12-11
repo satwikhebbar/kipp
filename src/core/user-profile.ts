@@ -60,6 +60,12 @@ export interface UserProfileExpectation {
   notionDataSourceId?: string | null
 }
 
+export interface UserProfileIdentity {
+  profileId: string
+  telegramBotId: string
+  ownerTelegramId: string
+}
+
 interface ProfileRow {
   user_id: string
   telegram_bot_id: string
@@ -138,6 +144,15 @@ export async function getUserProfile(env: Env): Promise<UserProfile | null> {
     .bind()
     .first<ProfileRow>()
   return row ? decode(row) : null
+}
+
+/** Checks that a workflow carries all three values needed to bind it to a profile. */
+export function hasCompleteUserProfileIdentity(value: unknown): value is UserProfileIdentity {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const identity = value as Record<string, unknown>
+  return [identity.profileId, identity.telegramBotId, identity.ownerTelegramId].every(
+    (field) => typeof field === "string" && field.trim().length > 0,
+  )
 }
 
 /** Loads the configured profile only when it still matches an approved workflow identity and destination. */

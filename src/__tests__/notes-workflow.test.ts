@@ -1,12 +1,42 @@
+import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers"
 import { afterEach, expect, it, vi } from "vitest"
 import { createInteractionRouter } from "../core/interaction-router-client"
 import type { Env } from "../core/types"
 import { createTelegramClient } from "../integrations/telegram"
+import { runNotesWorkflow } from "../notes/runner"
+import type { NotesWorkflowParams } from "../notes/types"
 import { handleTelegramWebhook } from "../triggers/telegram-webhook"
 import { createTestAppDb } from "./d1-test-db"
 import { sqliteInteractionRouter } from "./fixtures/interaction-router"
 
 afterEach(() => vi.unstubAllGlobals())
+
+it("stops a Notes workflow when its profile identity is absent or incomplete", async () => {
+  const h = envFixture()
+  const payload = {
+    chatId: "100",
+    userId: "42",
+    requestText: "A thought",
+    telegramMessageId: 10,
+    receivedAtMs: Date.now(),
+  }
+
+  for (const profileIdentity of [undefined, {}, { profileId: "profile-test" }]) {
+    const stepNames: string[] = []
+    const step = {
+      do: async (name: string, _options: unknown, fn: () => Promise<unknown>) => {
+        stepNames.push(name)
+        return fn()
+      },
+    } as unknown as WorkflowStep
+    await runNotesWorkflow(
+      h.env,
+      { payload: { ...payload, profileIdentity } } as WorkflowEvent<NotesWorkflowParams>,
+      step,
+    )
+    expect(stepNames).toEqual(["notes-profile-identity"])
+  }
+})
 
 function envFixture() {
   const ids = new Set<string>()

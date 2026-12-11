@@ -13,7 +13,12 @@ import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../cor
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { createTokenVault } from "../core/token-vault-client"
 import { type Env, INTERACTION_KIND } from "../core/types"
-import { requireMatchingUserProfile, requireUserProfile, userProfileMatches } from "../core/user-profile"
+import {
+  hasCompleteUserProfileIdentity,
+  requireMatchingUserProfile,
+  requireUserProfile,
+  userProfileMatches,
+} from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { BufferDestinationError, discoverBufferDestination } from "../integrations/buffer/client"
 import { bufferRedirectUri } from "../integrations/buffer/oauth"
@@ -68,7 +73,7 @@ export async function runNotesWorkflow(
     return
   const profileAtStart = await checkpoint("notes-profile-identity", () => requireUserProfile(env))
   if (
-    !p.profileIdentity ||
+    !hasCompleteUserProfileIdentity(p.profileIdentity) ||
     !userProfileMatches(profileAtStart, {
       profileId: p.profileIdentity.profileId,
       telegramBotId: p.profileIdentity.telegramBotId,

@@ -12,7 +12,12 @@ import { addReportedCostUsd, computeCost, formatCostLine } from "../core/cost"
 import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../core/feedback-session"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowParams } from "../core/types"
-import { requireMatchingUserProfile, requireUserProfile, userProfileMatches } from "../core/user-profile"
+import {
+  hasCompleteUserProfileIdentity,
+  requireMatchingUserProfile,
+  requireUserProfile,
+  userProfileMatches,
+} from "../core/user-profile"
 import { waitForWorkflowEvent } from "../core/workflow-events"
 import { createGitHubClient } from "../integrations/github"
 import { createLinkedInClient, getLinkedInToken, LinkedInError } from "../integrations/linkedin"
@@ -209,7 +214,7 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
     const boundProfile = await requireUserProfile(this.env)
     const identity = event.payload.identity
     if (
-      !identity ||
+      !hasCompleteUserProfileIdentity(identity) ||
       !userProfileMatches(boundProfile, {
         profileId: identity.profileId,
         telegramBotId: identity.telegramBotId,
