@@ -13,7 +13,7 @@ import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../cor
 import { createInteractionRouter } from "../core/interaction-router-client"
 import { createTokenVault } from "../core/token-vault-client"
 import { type Env, INTERACTION_KIND } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { requireMatchingUserProfile, requireUserProfile, userProfileMatches } from "../core/user-profile"
 import { isWorkflowInterruption, waitForWorkflowEvent } from "../core/workflow-events"
 import { BufferDestinationError, discoverBufferDestination } from "../integrations/buffer/client"
 import { bufferRedirectUri } from "../integrations/buffer/oauth"
@@ -68,9 +68,12 @@ export async function runNotesWorkflow(
     return
   const profileAtStart = await checkpoint("notes-profile-identity", () => requireUserProfile(env))
   if (
-    profileAtStart.id !== p.profileIdentity?.profileId ||
-    profileAtStart.telegramBotId !== p.profileIdentity?.telegramBotId ||
-    profileAtStart.telegramUserId !== p.profileIdentity?.ownerTelegramId ||
+    !p.profileIdentity ||
+    !userProfileMatches(profileAtStart, {
+      profileId: p.profileIdentity.profileId,
+      telegramBotId: p.profileIdentity.telegramBotId,
+      ownerTelegramId: p.profileIdentity.ownerTelegramId,
+    }) ||
     p.userId !== profileAtStart.telegramUserId
   )
     return
@@ -191,13 +194,13 @@ export async function runNotesWorkflow(
         actions: { [resume.interactionId]: INTERACTION_KIND.NOTES_CONTINUE },
       })
       const currentProfile = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
-        requireUserProfile(env),
+        requireMatchingUserProfile(env, {
+          profileId: profileAtStart.id,
+          telegramBotId: profileAtStart.telegramBotId,
+          ownerTelegramId: profileAtStart.telegramUserId,
+        }),
       )
-      if (
-        currentProfile.id !== profileAtStart.id ||
-        currentProfile.telegramBotId !== profileAtStart.telegramBotId ||
-        currentProfile.telegramUserId !== profileAtStart.telegramUserId
-      ) {
+      if (!currentProfile) {
         turn = createConversationTurn()
         await notify(
           `notes-profile-changed-${version}`,
@@ -406,14 +409,14 @@ export async function runNotesWorkflow(
         deadlineMs: snapshot.deadlineMs,
       })
       const currentProfile = await checkpoint(`notes-profile-check-${version}-${eventNumber}`, () =>
-        requireUserProfile(env),
+        requireMatchingUserProfile(env, {
+          profileId: profileAtStart.id,
+          telegramBotId: profileAtStart.telegramBotId,
+          ownerTelegramId: profileAtStart.telegramUserId,
+          bufferChannelId: destination.channelId,
+        }),
       )
-      if (
-        currentProfile.id !== profileAtStart.id ||
-        currentProfile.telegramBotId !== profileAtStart.telegramBotId ||
-        currentProfile.telegramUserId !== profileAtStart.telegramUserId ||
-        currentProfile.destinations.buffer?.substackChannelId !== destination.channelId
-      ) {
+      if (!currentProfile) {
         turn = createConversationTurn()
         await notify(
           `notes-profile-changed-${version}`,

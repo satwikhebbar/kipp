@@ -1,6 +1,6 @@
 import { createTokenVault } from "../../core/token-vault-client"
 import type { Env } from "../../core/types"
-import { getUserProfile, telegramBotId } from "../../core/user-profile"
+import { getMatchingUserProfile } from "../../core/user-profile"
 import { fingerprintCommand } from "../../notes/review"
 import { isNoteTimingFuture } from "../../notes/timing"
 import {
@@ -25,21 +25,17 @@ interface PublicationRecord {
   reconciliationAttempted?: boolean
 }
 
-/** Confirms the reviewed owner, bot and channel still match the persisted profile. */
-async function approvedProfileMatches(env: Env, approved: ApprovedPublication): Promise<boolean | null> {
+/** Loads the profile authorized by this approval; undefined means it could not be read. */
+async function approvedProfile(env: Env, approved: ApprovedPublication) {
   try {
-    const profile = await getUserProfile(env)
-    return Boolean(
-      profile &&
-        profile.id === approved.profileIdentity.profileId &&
-        profile.telegramUserId === approved.profileIdentity.ownerTelegramId &&
-        profile.telegramBotId === approved.profileIdentity.telegramBotId &&
-        profile.telegramUserId === env.TELEGRAM_ALLOWED_USER_ID?.trim() &&
-        profile.telegramBotId === telegramBotId(env.TELEGRAM_BOT_TOKEN) &&
-        profile.destinations.buffer?.substackChannelId === approved.command.destination.channelId,
-    )
+    return await getMatchingUserProfile(env, {
+      profileId: approved.profileIdentity.profileId,
+      ownerTelegramId: approved.profileIdentity.ownerTelegramId,
+      telegramBotId: approved.profileIdentity.telegramBotId,
+      bufferChannelId: approved.command.destination.channelId,
+    })
   } catch {
-    return null
+    return undefined
   }
 }
 
@@ -122,7 +118,7 @@ export class BufferPublicationDO implements DurableObject {
           action.receivedAtMs >= initial.approved.deadlineMs
         )
           return new Response("Invalid Retry", { status: 409 })
-        const profileMatches = await approvedProfileMatches(this.env, initial.approved)
+        const currentProfile = await approvedProfile(this.env, initial.approved)
         const latest = this.read()
         if (!latest || latest.approved.fingerprint !== initial.approved.fingerprint)
           return new Response("Publication changed", { status: 409 })
@@ -133,14 +129,14 @@ export class BufferPublicationDO implements DurableObject {
           )
         )
           return Response.json(await this.joinSubmit())
-        if (profileMatches === null)
+        if (currentProfile === undefined)
           return Response.json({
             kind: "rejected",
             reason: "profile-unavailable",
             repair: "configuration",
             ...(initial.attemptId ? { attemptId: initial.attemptId } : {}),
           })
-        if (!profileMatches)
+        if (!currentProfile)
           return new Response("Profile or destination changed; start a fresh Note review", { status: 409 })
         if (
           latest.phase !== "finished" ||
@@ -269,10 +265,8 @@ export class BufferPublicationDO implements DurableObject {
       this.finish(record, { kind: "rejected", reason, repair })
     if (Date.now() >= approved.deadlineMs) return reject("review-expired", "none")
     if (!isNoteTimingFuture(approved.command.timing)) return reject("schedule-elapsed", "none")
-    const profileMatches = await approvedProfileMatches(this.env, approved)
-    if (profileMatches === null) return reject("profile-unavailable", "configuration")
-    if (!profileMatches) return reject("destination-changed", "configuration")
-    const profile = await getUserProfile(this.env)
+    const profile = await approvedProfile(this.env, approved)
+    if (profile === undefined) return reject("profile-unavailable", "configuration")
     if (!profile) return reject("destination-changed", "configuration")
     let access: Awaited<ReturnType<ReturnType<typeof createTokenVault>["acquireBufferAccess"]>>
     try {

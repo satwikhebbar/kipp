@@ -1,7 +1,12 @@
 import { createProfileNotionClient, type NotionClient, ProfileNotionSourceChangedError } from "../integrations/notion"
 import { createIdeaManager, type IdeaInput } from "../linkedin/ideas/manager"
 import type { Env, Source } from "./types"
-import { ProfileConfigurationError, requireUserProfile } from "./user-profile"
+import {
+  ProfileConfigurationError,
+  requireMatchingUserProfile,
+  requireUserProfile,
+  userProfileMatches,
+} from "./user-profile"
 
 const RECORD_KEY = "record"
 
@@ -77,9 +82,8 @@ export class IdeaIngestDO implements DurableObject {
     }
     if (!key || !idea?.body) return new Response("invalid ingest", { status: 400 })
 
-    const profile = await requireUserProfile(this.env)
-    if (profile.sources.notion?.ideasDataSourceId !== sourceDataSourceId)
-      return new Response("Notion source changed; retry against the current profile", { status: 409 })
+    const profile = await requireMatchingUserProfile(this.env, { notionDataSourceId: sourceDataSourceId })
+    if (!profile) return new Response("Notion source changed; retry against the current profile", { status: 409 })
     let notionClient: NotionClient
     try {
       notionClient = await createProfileNotionClient(this.env, sourceDataSourceId)
@@ -124,9 +128,11 @@ export class IdeaIngestDO implements DurableObject {
     if (!pageId || !ideaId || !identity) return new Response("invalid start", { status: 400 })
     const profile = await requireUserProfile(this.env)
     if (
-      identity.profileId !== profile.id ||
-      identity.telegramBotId !== profile.telegramBotId ||
-      identity.ownerTelegramId !== profile.telegramUserId
+      !userProfileMatches(profile, {
+        profileId: identity.profileId,
+        telegramBotId: identity.telegramBotId,
+        ownerTelegramId: identity.ownerTelegramId,
+      })
     )
       return new Response("profile identity mismatch", { status: 403 })
 

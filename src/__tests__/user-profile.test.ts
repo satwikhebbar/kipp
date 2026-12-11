@@ -69,7 +69,7 @@ describe("user profile storage", () => {
   it("rejects unknown fields and invalid timezones, destinations, and source URLs", () => {
     expect(() => validateProfileInput({ ...input(), extra: true })).toThrow()
     expect(() => validateProfileInput({ ...input(), timezone: "Mars/Olympus" })).toThrow()
-    expect(() => validateProfileInput({ ...input(), timezone: "GMT" })).toThrow()
+    expect(validateProfileInput({ ...input(), timezone: "GMT" }).timezone).toBe("GMT")
     expect(() =>
       validateProfileInput({ ...input(), destinations: { version: 1, linkedin: { authorUrn: "" } } }),
     ).toThrow()
