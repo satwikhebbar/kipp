@@ -2,9 +2,11 @@ import { createProfileNotionClient, type NotionClient, ProfileNotionSourceChange
 import { createIdeaManager, type IdeaInput } from "../linkedin/ideas/manager"
 import type { Env, Source } from "./types"
 import {
+  hasCompleteUserProfileIdentity,
   ProfileConfigurationError,
   requireMatchingUserProfile,
   requireUserProfile,
+  type UserProfileIdentity,
   userProfileMatches,
 } from "./user-profile"
 
@@ -78,9 +80,10 @@ export class IdeaIngestDO implements DurableObject {
       key: string
       idea: IdeaInput
       startWorkflow?: boolean
-      sourceDataSourceId: string
+      sourceDataSourceId?: unknown
     }
-    if (!key || !idea?.body) return new Response("invalid ingest", { status: 400 })
+    if (!key || !idea?.body || typeof sourceDataSourceId !== "string" || sourceDataSourceId.trim().length === 0)
+      return new Response("invalid ingest", { status: 400 })
 
     const profile = await requireMatchingUserProfile(this.env, { notionDataSourceId: sourceDataSourceId })
     if (!profile) return new Response("Notion source changed; retry against the current profile", { status: 409 })
@@ -123,9 +126,10 @@ export class IdeaIngestDO implements DurableObject {
       pageId: string
       ideaId: string
       source: Source
-      identity?: ProfileIdentity
+      identity?: unknown
     }
-    if (!pageId || !ideaId || !identity) return new Response("invalid start", { status: 400 })
+    if (!pageId || !ideaId || !hasCompleteUserProfileIdentity(identity))
+      return new Response("invalid start", { status: 400 })
     const profile = await requireUserProfile(this.env)
     if (
       !userProfileMatches(profile, {
@@ -246,8 +250,4 @@ export function createIdeaIngest(env: Env): {
   return { ingest, start }
 }
 
-export interface ProfileIdentity {
-  profileId: string
-  telegramBotId: string
-  ownerTelegramId: string
-}
+export type ProfileIdentity = UserProfileIdentity

@@ -177,28 +177,39 @@ function makeHarness() {
     return new IdeaIngestDO(ctx as never, env as never).fetch(new Request(url, { ...init }))
   }
 
-  function ingest(key: string, body: string, startWorkflow?: boolean) {
+  function ingestRaw(key: string, payload: Record<string, unknown>) {
     return doFetch(`ingest:${NOTION_DS}:${key}`, "http://ingest/ingest", {
       method: "POST",
-      body: JSON.stringify({
-        key,
-        sourceDataSourceId: NOTION_DS,
-        idea: { status: "raw", source: "telegram", body, chatId: "100" },
-        startWorkflow,
-      }),
+      body: JSON.stringify(payload),
     })
   }
 
-  function start(pageId: string, ideaId: string) {
+  function ingest(key: string, body: string, startWorkflow?: boolean) {
+    return ingestRaw(key, {
+      key,
+      sourceDataSourceId: NOTION_DS,
+      idea: { status: "raw", source: "telegram", body, chatId: "100" },
+      startWorkflow,
+    })
+  }
+
+  function startRaw(pageId: string, body: Record<string, unknown>) {
     return doFetch(`claim:${pageId}`, "http://ingest/start", {
       method: "POST",
-      body: JSON.stringify({
-        pageId,
-        ideaId,
-        source: "telegram",
-        identity: { profileId: "profile-test", telegramBotId: "123", ownerTelegramId: "42" },
-      }),
+      body: JSON.stringify(body),
     })
+  }
+
+  function start(
+    pageId: string,
+    ideaId: string,
+    identity: unknown = {
+      profileId: "profile-test",
+      telegramBotId: "123",
+      ownerTelegramId: "42",
+    },
+  ) {
+    return startRaw(pageId, { pageId, ideaId, source: "telegram", identity })
   }
 
   async function setDataSource(sourceId: string) {
@@ -219,7 +230,9 @@ function makeHarness() {
     workflows,
     notion,
     ingest,
+    ingestRaw,
     start,
+    startRaw,
     setDataSource,
     changeSourceAfterNextProfileRead(sourceId: string) {
       changeSourceAfterProfileRead = sourceId
@@ -232,6 +245,46 @@ afterEach(() => {
 })
 
 describe("IdeaIngestDO", () => {
+  it("rejects absent or empty reserved Notion source IDs before contacting Notion", async () => {
+    const harness = makeHarness()
+    vi.stubGlobal("fetch", harness.notion.fetchStub)
+    const base = { idea: { status: "raw", source: "telegram", body: "Unbound idea", chatId: "100" } }
+
+    const absent = await harness.ingestRaw("missing-source", { ...base, key: "missing-source" })
+    const empty = await harness.ingestRaw("empty-source", {
+      ...base,
+      key: "empty-source",
+      sourceDataSourceId: "",
+    })
+
+    expect(absent.status).toBe(400)
+    expect(empty.status).toBe(400)
+    expect(harness.notion.fetchStub).not.toHaveBeenCalled()
+    expect(harness.notion.writes).toEqual([])
+  })
+
+  it("rejects missing and partial workflow identity, and accepts only a complete matching binding", async () => {
+    const harness = makeHarness()
+
+    expect((await harness.startRaw("page-no-identity", { pageId: "page-no-identity", ideaId: "1" })).status).toBe(400)
+    expect((await harness.start("page-empty-identity", "1", {})).status).toBe(400)
+    expect((await harness.start("page-partial-identity", "1", { profileId: "profile-test" })).status).toBe(400)
+    expect(
+      (
+        await harness.start("page-mismatched-identity", "1", {
+          profileId: "other-profile",
+          telegramBotId: "123",
+          ownerTelegramId: "42",
+        })
+      ).status,
+    ).toBe(403)
+    expect(harness.workflows.size).toBe(0)
+
+    const valid = await harness.start("page-valid-identity", "1")
+    expect(valid.status).toBe(200)
+    expect(harness.workflows.size).toBe(1)
+  })
+
   it("rejects a source change between profile reads and retries against the original source without stale reuse", async () => {
     const harness = makeHarness()
     vi.stubGlobal("fetch", harness.notion.fetchStub)

@@ -3,9 +3,11 @@ import type { Env } from "../core/types"
 import {
   createMigratedProfile,
   getUserProfile,
+  hasCompleteUserProfileIdentity,
   ProfileConfigurationError,
   replaceUserProfile,
   requireUserProfile,
+  userProfileMatches,
   validateProfileInput,
 } from "../core/user-profile"
 import { createD1TestDbFromDirectory } from "./d1-test-db"
@@ -36,6 +38,26 @@ const input = () =>
   })
 
 describe("user profile storage", () => {
+  it("requires complete workflow identity bindings and compares each value", async () => {
+    const { env } = emptyEnv()
+    const profile = await createMigratedProfile(env, input())
+    const identity = {
+      profileId: profile.id,
+      telegramBotId: profile.telegramBotId,
+      ownerTelegramId: profile.telegramUserId,
+    }
+
+    expect(hasCompleteUserProfileIdentity(undefined)).toBe(false)
+    expect(hasCompleteUserProfileIdentity({})).toBe(false)
+    expect(hasCompleteUserProfileIdentity({ profileId: profile.id })).toBe(false)
+    expect(hasCompleteUserProfileIdentity({ ...identity, ownerTelegramId: " " })).toBe(false)
+    expect(hasCompleteUserProfileIdentity(identity)).toBe(true)
+    expect(userProfileMatches(profile, identity)).toBe(true)
+    expect(userProfileMatches(profile, { ...identity, profileId: "other-profile" })).toBe(false)
+    expect(userProfileMatches(profile, { ...identity, telegramBotId: "999" })).toBe(false)
+    expect(userProfileMatches(profile, { ...identity, ownerTelegramId: "99" })).toBe(false)
+  })
+
   it("creates a create-only profile and rejects a repeat without changing it", async () => {
     const { env } = emptyEnv()
     const first = await createMigratedProfile(env, input())
