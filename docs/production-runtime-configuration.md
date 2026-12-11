@@ -91,16 +91,19 @@ does not overwrite an existing profile. The Telegram IDs must match
 `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_ID`. Read the result with GET;
 it returns the current profile and revision with `Cache-Control: no-store`.
 
-Updates use PUT with the complete destinations, sources, timezone, and current
-`expectedRevision`; the profile ID and owner cannot be changed. Unknown fields,
-invalid versions or values, and stale revisions are rejected. If stored profile
-JSON is invalid, GET returns `profile: null`, `invalid: true`, and the current
-revision; correct it with a revision-checked PUT. Consumers fail closed until
-the profile is valid. The endpoint accepts no credentials. Prepare write JSON
-in a short-lived mode-`0600` file, send it with `Content-Type: application/json`
-and `--data-binary`, verify it through GET, then remove the file. Never put
-actual profile values in source control, command arguments, shell history, or
-logs.
+Updates use PUT with the complete profile fields from the POST body—
+`telegramBotId`, `telegramUserId`, `destinations`, `sources`, and `timezone`—
+omitting `operation` and adding the current `expectedRevision`. Include the
+unchanged owner IDs; they must still match `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_ALLOWED_USER_ID`. The profile ID and owner cannot be changed. Unknown
+fields, invalid versions or values, and stale revisions are rejected. If
+stored profile JSON is invalid, GET returns `profile: null`, `invalid: true`,
+and the current revision; correct it with a revision-checked PUT containing
+the same complete fields and owner IDs. Consumers fail closed until the
+profile is valid. The endpoint accepts no credentials. Prepare write JSON in a
+short-lived mode-`0600` file, send it with `Content-Type: application/json` and
+`--data-binary`, verify it through GET, then remove the file. Never put actual
+profile values in source control, command arguments, shell history, or logs.
 
 The standalone `scripts/migrate-to-notion` importer is separate from the Worker
 runtime. When using it, set `NOTION_IMPORT_DATA_SOURCE_ID` from the protected
