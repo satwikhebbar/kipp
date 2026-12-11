@@ -82,11 +82,13 @@ use the JSON value `null` when unset.
 
 Validation rejects unknown fields and unsupported document versions. LinkedIn
 author URNs must use the `urn:li:person:` form; Buffer and Notion IDs are
-non-empty and bounded; RSS URLs must use HTTP or HTTPS; timezone must be a
-valid timezone recognized by the runtime's `Intl.DateTimeFormat`, including
-IANA aliases such as `GMT` and numeric UTC offsets such as `+05:30`, or `null`.
-Meal planning and Notes support these same forms. Telegram IDs must be numeric and
-match the configured bot token and allowed owner.
+non-empty and bounded; RSS URLs must use HTTP or HTTPS; timezone must be an IANA
+time zone name such as `America/Los_Angeles`, `Asia/Kolkata`, or `UTC`, or
+`null`. Numeric UTC offsets and aliases such as `GMT` are rejected because
+Calendar event `timeZone` fields require a named zone, and a numeric offset
+cannot be mapped uniquely to one. Meal planning and Notes receive the same
+profile contract. Telegram IDs must be numeric and match the configured bot
+token and allowed owner.
 
 For a new deployment, provision `APP_DB`, set its ID in the production
 structural manifest, and apply `app-migrations/`. Initialize the profile using

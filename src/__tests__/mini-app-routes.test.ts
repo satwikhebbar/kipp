@@ -2210,7 +2210,7 @@ describe("Mini App HTTP boundary", () => {
       planId: "plan-feedback-removal",
       version: 1,
       weekStart: "2026-09-27T18:30:00.000Z",
-      timezone: "Asia/Kolkata",
+      timezone: "+05:30",
       schedule: { days: ["Mon"], slots: [{ id: "lunch", name: "Lunch" }] },
       candidate: { grid: { Mon: { lunch: { dish: "Rice", items: ["Rice"] } } }, easyBuys: [] },
       weeklyExceptions: { items: [] },
@@ -2245,7 +2245,14 @@ describe("Mini App HTTP boundary", () => {
       const path = String(input)
       if (path === "/mini-app/api/session")
         return new Response(JSON.stringify({ token: "session-token" }), { status: 201 })
-      if (path === "/mini-app/api/plan") return new Response(JSON.stringify({ status: "current", plan, history: [] }))
+      if (path === "/mini-app/api/plan")
+        return new Response(
+          JSON.stringify({
+            status: "current",
+            plan,
+            history: [plan, { ...plan, planId: "previous-week", weekStart: "2026-09-20T18:30:00.000Z" }],
+          }),
+        )
       if (path === "/mini-app/api/profile") {
         if (delayProfileGet) {
           delayProfileGet = false
@@ -2276,6 +2283,9 @@ describe("Mini App HTTP boundary", () => {
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
     await settle()
     const app = window.document.getElementById("app")
+    expect(app?.querySelector(".title")?.textContent).toContain("Week of Sep 28")
+    expect(app?.querySelector(".week-select option")?.textContent).toBe("Sep 28")
+    expect(app?.querySelector(".day")?.getAttribute("aria-label")).toContain("28")
     expect(app?.querySelector(".draft button")?.textContent).toBe("Remove")
 
     delayProfileGet = true
