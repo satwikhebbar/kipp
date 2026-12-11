@@ -44,6 +44,70 @@ migration failure stops the upload. `deploy:check` does not connect to or mutate
 production databases. Never
 put a secret in the production TOML, repository, test fixtures, or logs.
 
+## Shared profile
+
+`APP_DB` is the shared application D1 database, separate from
+`MEAL_PLANNING_DB`. Its singleton `user_profile` row stores the deployment
+owner's numeric Telegram bot and user IDs, versioned LinkedIn and Buffer
+destinations, timezone, and versioned Substack RSS and Notion Ideas sources.
+Missing optional destination/source objects may be omitted. A null timezone
+preserves existing defaults. OAuth credentials remain in runtime secrets or
+the encrypted token vault; household preferences remain in
+`MEAL_PLANNING_DB`.
+
+The create-only POST body has this shape; omit optional destination/source
+objects that are not configured:
+
+```json
+{
+  "operation": "migrate",
+  "telegramBotId": "<numeric bot ID>",
+  "telegramUserId": "<numeric allowed owner ID>",
+  "destinations": {
+    "version": 1,
+    "linkedin": { "authorUrn": "urn:li:person:<id>" },
+    "buffer": { "substackChannelId": "<channel ID>" }
+  },
+  "sources": {
+    "version": 1,
+    "substack": { "rssUrl": "https://<feed URL>" },
+    "notion": { "ideasDataSourceId": "<data source ID>" }
+  },
+  "timezone": "<IANA timezone or null>"
+}
+```
+
+Validation rejects unknown fields and unsupported document versions. LinkedIn
+author URNs must use the `urn:li:person:` form; Buffer and Notion IDs are
+non-empty and bounded; RSS URLs must use HTTP or HTTPS; timezone must be a
+valid IANA zone, `UTC`, or `null`. Telegram IDs must be numeric and match the
+configured bot token and allowed owner.
+
+For a new deployment, provision `APP_DB`, set its ID in the production
+structural manifest, and apply `app-migrations/`. Initialize the profile using
+the protected `/admin/profile` endpoint behind Cloudflare Access. POST with
+`operation: "migrate"` creates the row once from operator-supplied values and
+does not overwrite an existing profile. The Telegram IDs must match
+`TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_ID`. Read the result with GET;
+it returns the current profile and revision with `Cache-Control: no-store`.
+
+Updates use PUT with the complete destinations, sources, timezone, and current
+`expectedRevision`; the profile ID and owner cannot be changed. Unknown fields,
+invalid versions or values, and stale revisions are rejected. If stored profile
+JSON is invalid, GET returns `profile: null`, `invalid: true`, and the current
+revision; correct it with a revision-checked PUT. Consumers fail closed until
+the profile is valid. The endpoint accepts no credentials. Prepare write JSON
+in a short-lived mode-`0600` file, send it with `Content-Type: application/json`
+and `--data-binary`, verify it through GET, then remove the file. Never put
+actual profile values in source control, command arguments, shell history, or
+logs.
+
+The standalone `scripts/migrate-to-notion` importer is separate from the Worker
+runtime. When using it, set `NOTION_IMPORT_DATA_SOURCE_ID` from the protected
+profile response as the explicit import target. For existing-deployment
+rollout, maintenance-window prerequisites, migration order, verification, and
+rollback, see the operational follow-up on [issue #104](https://github.com/satwikhebbar/kipp/issues/104).
+
 ## Notes through Buffer
 
 The structural manifest already declares `NOTES_WORKFLOW` (`NotesWorkflow`) and

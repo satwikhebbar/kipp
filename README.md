@@ -177,7 +177,7 @@ before adding or changing a variable. Never commit credentials.
 | Token encryption | `TOKEN_ENCRYPTION_KEY_IDS`, plus one `TOKEN_ENCRYPTION_KEY_<key-id>` secret per listed ID |
 | Access | `ACCESS_TEAM`, `ACCESS_AUDIENCE`, `ACCESS_ADMIN_EMAILS` |
 | Workflow behavior | `POSTING_CADENCE_DAYS`, `WAIT_FOR_FEEDBACK_HOURS`; RSS URL and timezone are in the protected profile |
-| Shared profile | `APP_DB` D1 binding; see [profile setup and migration](docs/profile-setup.md) |
+| Shared profile | `APP_DB` D1 binding; see [shared profile operations](docs/production-runtime-configuration.md#shared-profile) |
 | Runtime | `DEPLOYMENT_ENV`, optional `LOG_LEVEL` |
 
 Generate a 32-byte base64url encryption key and store it under the active key
