@@ -14,6 +14,16 @@ function at(iso: string): number {
 }
 
 describe("resolvePlanningWeek", () => {
+  it.each([
+    ["+05", "2026-09-06T19:00:00.000Z", "2026-09-12T18:59:59.000Z"],
+    ["+0500", "2026-09-06T19:00:00.000Z", "2026-09-12T18:59:59.000Z"],
+    ["+05:00", "2026-09-06T19:00:00.000Z", "2026-09-12T18:59:59.000Z"],
+    ["+0530", CURRENT_WEEK_START, CURRENT_WEEK_END],
+    ["+05:30", CURRENT_WEEK_START, CURRENT_WEEK_END],
+  ])("resolves weeks using profile-supported numeric offset %s", (timezone, weekStart, weekEnd) => {
+    expect(resolvePlanningWeek(at("2026-09-09T03:30:00.000Z"), timezone)).toEqual({ weekStart, weekEnd })
+  })
+
   it("defaults Mon–Wed to the current week", () => {
     expect(resolvePlanningWeek(at("2026-09-07T03:30:00.000Z"), TZ)).toEqual({
       weekStart: CURRENT_WEEK_START,

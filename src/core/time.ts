@@ -3,7 +3,7 @@ import { DateTime, FixedOffsetZone, IANAZone, type Zone } from "luxon"
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
 const IANA_IDENTIFIER_PATTERN = /^[A-Za-z][A-Za-z0-9_+./-]*$/
-const UTC_OFFSET_PATTERN = /^([+-])(\d{2}):(\d{2})$/
+const UTC_OFFSET_PATTERN = /^([+-])(\d{2})(?::?(\d{2}))?$/
 const ISO_DATE_LENGTH = 10
 const LOCAL_TIME_LENGTH = 5
 
@@ -25,11 +25,11 @@ export function isValidTimeZone(timeZone: string): boolean {
   }
 }
 
-/** Converts Intl's numeric offset spelling to Luxon's fixed-offset zone. */
+/** Converts Intl's numeric offset spellings to Luxon's fixed-offset zone. */
 function luxonZone(timeZone: string): string | Zone {
   const offset = UTC_OFFSET_PATTERN.exec(timeZone)
   if (!offset) return timeZone
-  const minutes = Number(offset[2]) * 60 + Number(offset[3])
+  const minutes = Number(offset[2]) * 60 + Number(offset[3] ?? 0)
   return FixedOffsetZone.instance((offset[1] === "-" ? -1 : 1) * minutes)
 }
 

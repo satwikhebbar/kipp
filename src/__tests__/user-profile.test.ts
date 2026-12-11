@@ -100,4 +100,17 @@ describe("user profile storage", () => {
       validateProfileInput({ ...input(), sources: { version: 1, substack: { rssUrl: "file:///etc/passwd" } } }),
     ).toThrow()
   })
+
+  it.each([
+    "+05",
+    "+0500",
+    "+05:00",
+    "+0530",
+    "+05:30",
+  ])("loads previously stored numeric timezone offset %s", async (timezone) => {
+    const { db, env } = emptyEnv()
+    await createMigratedProfile(env, input())
+    db.prepare("UPDATE user_profile SET timezone = ? WHERE singleton_key = 'primary'").run(timezone)
+    expect((await requireUserProfile(env)).timezone).toBe(timezone)
+  })
 })
