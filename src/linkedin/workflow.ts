@@ -12,7 +12,7 @@ import { addReportedCostUsd, computeCost, formatCostLine } from "../core/cost"
 import { remainingFeedbackTimeoutSeconds, resolveFeedbackDeadline } from "../core/feedback-session"
 import { createInteractionRouter, type InteractionRegistration } from "../core/interaction-router-client"
 import { type Env, INTERACTION_KIND, type LLMUsage, type WorkflowParams } from "../core/types"
-import { requireUserProfile } from "../core/user-profile"
+import { requireMatchingUserProfile, requireUserProfile, userProfileMatches } from "../core/user-profile"
 import { waitForWorkflowEvent } from "../core/workflow-events"
 import { createGitHubClient } from "../integrations/github"
 import { createLinkedInClient, getLinkedInToken, LinkedInError } from "../integrations/linkedin"
@@ -210,9 +210,11 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
     const identity = event.payload.identity
     if (
       !identity ||
-      identity.profileId !== boundProfile.id ||
-      identity.telegramBotId !== boundProfile.telegramBotId ||
-      identity.ownerTelegramId !== boundProfile.telegramUserId
+      !userProfileMatches(boundProfile, {
+        profileId: identity.profileId,
+        telegramBotId: identity.telegramBotId,
+        ownerTelegramId: identity.ownerTelegramId,
+      })
     )
       throw new Error("This LinkedIn workflow is not bound to the current Kipp profile. Start a fresh authorized run.")
     let turn = createConversationTurn()
@@ -439,13 +441,15 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
           )
         continue
       }
-      const currentReviewProfile = await stepDo(`linkedin-review-profile-${round}`, () => requireUserProfile(this.env))
-      if (
-        currentReviewProfile.id !== identity.profileId ||
-        currentReviewProfile.telegramBotId !== identity.telegramBotId ||
-        currentReviewProfile.telegramUserId !== identity.ownerTelegramId ||
-        currentReviewProfile.destinations.linkedin?.authorUrn !== state.reviewedAuthorUrn
-      ) {
+      const currentReviewProfile = await stepDo(`linkedin-review-profile-${round}`, () =>
+        requireMatchingUserProfile(this.env, {
+          profileId: identity.profileId,
+          telegramBotId: identity.telegramBotId,
+          ownerTelegramId: identity.ownerTelegramId,
+          linkedinAuthorUrn: state.reviewedAuthorUrn,
+        }),
+      )
+      if (!currentReviewProfile) {
         if (state.chatId && this.env.TELEGRAM_BOT_TOKEN)
           await stepDo(`linkedin-profile-changed-${round}`, () =>
             createTelegramClient(this.env.TELEGRAM_BOT_TOKEN).sendMessage(
@@ -518,16 +522,14 @@ export class PipelineWorkflow extends WorkflowEntrypoint<Env, WorkflowParams> {
           let publication: { kind: "ok"; urn: string } | { kind: "needs-auth" } | { kind: "configuration-changed" }
           try {
             publication = await stepDo(`linkedin-publish-${round}-${attempt}`, async () => {
-              const current = await requireUserProfile(this.env).catch(() => null)
+              const current = await requireMatchingUserProfile(this.env, {
+                profileId: state.reviewedProfileId,
+                ownerTelegramId: state.reviewedOwnerTelegramId,
+                telegramBotId: state.reviewedTelegramBotId,
+                linkedinAuthorUrn: state.reviewedAuthorUrn,
+              }).catch(() => null)
               if (!current) return { kind: "configuration-changed" as const }
               const authorUrn = current.destinations.linkedin?.authorUrn
-              if (
-                current.id !== state.reviewedProfileId ||
-                current.telegramUserId !== state.reviewedOwnerTelegramId ||
-                current.telegramBotId !== state.reviewedTelegramBotId ||
-                authorUrn !== state.reviewedAuthorUrn
-              )
-                return { kind: "configuration-changed" as const }
               const publishToken = await getLinkedInToken(this.env)
               if (!publishToken || !authorUrn) return { kind: "needs-auth" as const }
               try {

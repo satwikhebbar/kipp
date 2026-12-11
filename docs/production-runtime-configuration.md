@@ -73,15 +73,19 @@ objects that are not configured:
     "substack": { "rssUrl": "https://<feed URL>" },
     "notion": { "ideasDataSourceId": "<data source ID>" }
   },
-  "timezone": "<IANA timezone or null>"
+  "timezone": null
 }
 ```
+
+Set `timezone` to a string such as `"America/Los_Angeles"` when configured;
+use the JSON value `null` when unset.
 
 Validation rejects unknown fields and unsupported document versions. LinkedIn
 author URNs must use the `urn:li:person:` form; Buffer and Notion IDs are
 non-empty and bounded; RSS URLs must use HTTP or HTTPS; timezone must be a
-valid IANA zone, `UTC`, or `null`. Telegram IDs must be numeric and match the
-configured bot token and allowed owner.
+valid timezone recognized by the runtime's `Intl.DateTimeFormat` (including
+valid IANA aliases such as `GMT`) or `null`. Telegram IDs must be numeric and
+match the configured bot token and allowed owner.
 
 For a new deployment, provision `APP_DB`, set its ID in the production
 structural manifest, and apply `app-migrations/`. Initialize the profile using
@@ -106,8 +110,9 @@ short-lived mode-`0600` file, send it with `Content-Type: application/json` and
 profile values in source control, command arguments, shell history, or logs.
 
 The standalone `scripts/migrate-to-notion` importer is separate from the Worker
-runtime. When using it, set `NOTION_IMPORT_DATA_SOURCE_ID` from the protected
-profile response as the explicit import target. For existing-deployment
+runtime and is not part of runtime profile configuration. When using it, set
+its existing `NOTION_IDEAS_DATA_SOURCE_ID` environment variable from the
+protected profile response as the explicit import target. For existing-deployment
 rollout, maintenance-window prerequisites, migration order, verification, and
 rollback, see the operational follow-up on [issue #104](https://github.com/satwikhebbar/kipp/issues/104).
 

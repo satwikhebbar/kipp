@@ -51,6 +51,15 @@ export interface UserProfile {
   updatedAt: number
 }
 
+export interface UserProfileExpectation {
+  profileId?: string
+  telegramBotId?: string
+  ownerTelegramId?: string
+  linkedinAuthorUrn?: string | null
+  bufferChannelId?: string | null
+  notionDataSourceId?: string | null
+}
+
 interface ProfileRow {
   user_id: string
   telegram_bot_id: string
@@ -77,10 +86,9 @@ export function telegramBotId(token: string): string {
   return id
 }
 
-/** Validates an IANA timezone while permitting the legacy unset state. */
+/** Validates a runtime-supported IANA timezone while permitting the legacy unset state. */
 function timezoneIsValid(value: string | null): boolean {
   if (value === null) return true
-  if (value !== "UTC" && !value.includes("/")) return false
   try {
     new Intl.DateTimeFormat("en", { timeZone: value })
     return true
@@ -132,16 +140,49 @@ export async function getUserProfile(env: Env): Promise<UserProfile | null> {
   return row ? decode(row) : null
 }
 
+/** Loads the configured profile only when it still matches an approved workflow identity and destination. */
+export async function getMatchingUserProfile(env: Env, expected: UserProfileExpectation): Promise<UserProfile | null> {
+  const profile = await getUserProfile(env)
+  if (!profile || !isConfiguredProfile(profile, env) || !userProfileMatches(profile, expected)) return null
+  return profile
+}
+
+/** Requires a configured profile, returning null only when its workflow identity or destination changed. */
+export async function requireMatchingUserProfile(
+  env: Env,
+  expected: UserProfileExpectation,
+): Promise<UserProfile | null> {
+  const profile = await requireUserProfile(env)
+  return userProfileMatches(profile, expected) ? profile : null
+}
+
+/** Compares a loaded profile with the identity and destination captured by a workflow. */
+export function userProfileMatches(profile: UserProfile, expected: UserProfileExpectation): boolean {
+  return (
+    (expected.profileId === undefined || profile.id === expected.profileId) &&
+    (expected.telegramBotId === undefined || profile.telegramBotId === expected.telegramBotId) &&
+    (expected.ownerTelegramId === undefined || profile.telegramUserId === expected.ownerTelegramId) &&
+    (expected.linkedinAuthorUrn === undefined ||
+      (profile.destinations.linkedin?.authorUrn ?? null) === expected.linkedinAuthorUrn) &&
+    (expected.bufferChannelId === undefined ||
+      (profile.destinations.buffer?.substackChannelId ?? null) === expected.bufferChannelId) &&
+    (expected.notionDataSourceId === undefined ||
+      (profile.sources.notion?.ideasDataSourceId ?? null) === expected.notionDataSourceId)
+  )
+}
+
+/** Checks that the profile owner and bot match this deployment's configured identity. */
+function isConfiguredProfile(profile: UserProfile, env: Env): boolean {
+  const owner = env.TELEGRAM_ALLOWED_USER_ID?.trim()
+  return Boolean(
+    owner && profile.telegramUserId === owner && profile.telegramBotId === telegramBotId(env.TELEGRAM_BOT_TOKEN),
+  )
+}
+
 /** Loads a profile and verifies its bot and owner against deployment configuration. */
 export async function requireUserProfile(env: Env): Promise<UserProfile> {
   const profile = await getUserProfile(env)
-  const owner = env.TELEGRAM_ALLOWED_USER_ID?.trim()
-  if (
-    !profile ||
-    !owner ||
-    profile.telegramUserId !== owner ||
-    profile.telegramBotId !== telegramBotId(env.TELEGRAM_BOT_TOKEN)
-  )
+  if (!profile || !isConfiguredProfile(profile, env))
     throw new ProfileConfigurationError(
       "Kipp profile, Telegram bot, and TELEGRAM_ALLOWED_USER_ID must be configured to the same owner.",
     )
