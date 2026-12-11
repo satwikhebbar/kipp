@@ -88,11 +88,12 @@ describe("user profile storage", () => {
     await expect(requireUserProfile(env)).rejects.toThrow("same owner")
   })
 
-  it("rejects unknown fields and invalid timezones, destinations, and source URLs", () => {
+  it("rejects unknown fields, non-IANA timezones, destinations, and source URLs", () => {
     expect(() => validateProfileInput({ ...input(), extra: true })).toThrow()
     expect(() => validateProfileInput({ ...input(), timezone: "Mars/Olympus" })).toThrow()
-    expect(validateProfileInput({ ...input(), timezone: "GMT" }).timezone).toBe("GMT")
-    expect(validateProfileInput({ ...input(), timezone: "+05:30" }).timezone).toBe("+05:30")
+    expect(validateProfileInput({ ...input(), timezone: "UTC" }).timezone).toBe("UTC")
+    expect(() => validateProfileInput({ ...input(), timezone: "GMT" })).toThrow()
+    expect(() => validateProfileInput({ ...input(), timezone: "+05:30" })).toThrow()
     expect(() =>
       validateProfileInput({ ...input(), destinations: { version: 1, linkedin: { authorUrn: "" } } }),
     ).toThrow()
@@ -107,10 +108,10 @@ describe("user profile storage", () => {
     "+05:00",
     "+0530",
     "+05:30",
-  ])("loads previously stored numeric timezone offset %s", async (timezone) => {
+  ])("fails closed on previously stored numeric timezone offset %s", async (timezone) => {
     const { db, env } = emptyEnv()
     await createMigratedProfile(env, input())
     db.prepare("UPDATE user_profile SET timezone = ? WHERE singleton_key = 'primary'").run(timezone)
-    expect((await requireUserProfile(env)).timezone).toBe(timezone)
+    await expect(requireUserProfile(env)).rejects.toBeInstanceOf(ProfileConfigurationError)
   })
 })

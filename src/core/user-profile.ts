@@ -1,3 +1,4 @@
+import { IANAZone } from "luxon"
 import { z } from "zod"
 import type { Env } from "./types"
 
@@ -92,15 +93,10 @@ export function telegramBotId(token: string): string {
   return id
 }
 
-/** Validates a runtime-supported IANA timezone while permitting the legacy unset state. */
+/** Validates an IANA timezone for Calendar's event timeZone field and permits the legacy unset state. */
 function timezoneIsValid(value: string | null): boolean {
   if (value === null) return true
-  try {
-    new Intl.DateTimeFormat("en", { timeZone: value })
-    return true
-  } catch {
-    return false
-  }
+  return value === "UTC" || (value.includes("/") && IANAZone.isValidZone(value))
 }
 
 /** Reads revision metadata without decoding configuration, for protected operator recovery only. */
