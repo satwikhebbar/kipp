@@ -32,5 +32,13 @@ One implementation iteration delivers the snapshot contract, all consumer migrat
 
 ## Human Review Impact
 
-- **database — not matched:** no D1 schema, migration, retention, deletion, or stored-record lifecycle change. Existing `user_profile` and `meal_profile` rows keep their schema and lifecycle; snapshots are existing workflow step/checkpoint state and existing persisted review/plan fields.
+- **database — matched:** no D1 schema or migration changes, but the plan persists new profile snapshot data in durable workflow state (the LinkedIn review checkpoint and the Notes refreshed snapshot) and changes which stored profile fields are created across checkpoints, so the stored-data lifecycle criterion applies.
 - **ux — not matched:** no user-facing command, message, destination, or publication policy changes. Existing setup guidance, stale-profile/destination refusals, Notes channel repair, Calendar edit timezone behavior, and meal-planning retry behavior are preserved.
+
+## Implementation Iterations and Review Budget
+
+The schedule and budget below are those approved in reviewer verdict issue-132-plan-verdict-1.
+
+Iteration count: 1. Review budget: 6 changes_requested retries total, comprising three for the implementation iteration and three reserved for PR feedback.
+
+1. Implement and verify the complete plan: add the verified profile snapshot contract and helper changes; migrate LinkedIn, Notes/Buffer, Calendar, meal planning, cadence, RSS, and Notion/idea-ingest consumer boundaries; add documentation and the specified read-count, refresh-boundary, and preservation tests; run the affected unit suites, `pnpm test:integration`, and `pnpm check`.
