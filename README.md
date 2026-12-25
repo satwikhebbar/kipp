@@ -340,6 +340,10 @@ Telegram permits only one webhook per bot, so use a separate development bot.
    default `.wrangler/state` is workspace-local; ports and external services
    are not automatically isolated.
 
+   Use TARS at [commit `07342b0`](https://github.com/satwikhebbar/tars/commit/07342b0)
+   or newer, and rerun its setup to update the installed `tars` command. Older
+   versions ignore the provider setting and create AoE worktrees instead.
+
    This repository now tracks `.tars/config.json`. If you already have a local,
    ignored file at that path, back it up before updating the checkout and move
    any personal harness settings to your device TARS configuration. Local copy
