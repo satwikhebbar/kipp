@@ -26,7 +26,8 @@ wrangler.local.toml
 .claude/
 .codex/
 .cursor/
-.tars/
+.tars/*
+!.tars/config.json
 
 # Beads / Dolt files (added by bd init)
 .dolt/
