@@ -331,6 +331,25 @@ Telegram permits only one webhook per bot, so use a separate development bot.
    worktree also keeps its own local database under `.wrangler/state`
    (gitignored); deleting that directory resets it and the next `pnpm dev`
    re-applies the migrations.
+
+   TARS lanes use Clove for workspace setup. Install and initialize Clove for
+   this repository on macOS, then keep `.dev.vars` and `wrangler.local.toml` in the main
+   checkout. Clove copies these local files into its golden image and each new
+   lane; their contents stay out of Git, but the local copies include secrets.
+   Protect and clean up those copies as you would the originals. The `pnpm`
+   install step is detected by Clove. Check
+   `clove config` when local overrides or setup requirements change. Wrangler's
+   default `.wrangler/state` is workspace-local; ports and external services
+   are not automatically isolated.
+
+   Use TARS at [commit `07342b0`](https://github.com/satwikhebbar/tars/commit/07342b0)
+   or newer, and rerun its setup to update the installed `tars` command. Older
+   versions ignore the provider setting and create AoE worktrees instead.
+
+   This repository now tracks `.tars/config.json`. If you already have a local,
+   ignored file at that path, back it up before updating the checkout and move
+   any personal harness settings to your device TARS configuration. Local copy
+   rules belong in Clove; the shared TARS configuration disables `worktreeFiles`.
 4. Expose it with `ngrok http 8787`.
 5. Run `pnpm run webhook:dev` to point the development bot at the active tunnel.
 
