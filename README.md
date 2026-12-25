@@ -334,8 +334,10 @@ Telegram permits only one webhook per bot, so use a separate development bot.
 
    TARS lanes use Clove for workspace setup. Install and initialize Clove for
    this repository on macOS, then keep `.dev.vars` and `wrangler.local.toml` in the main
-   checkout. Clove copies these local files into each new lane; their contents
-   stay out of Git. The `pnpm` install step is detected by Clove. Check
+   checkout. Clove copies these local files into its golden image and each new
+   lane; their contents stay out of Git, but the local copies include secrets.
+   Protect and clean up those copies as you would the originals. The `pnpm`
+   install step is detected by Clove. Check
    `clove config` when local overrides or setup requirements change. Wrangler's
    default `.wrangler/state` is workspace-local; ports and external services
    are not automatically isolated.
