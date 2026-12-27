@@ -1,0 +1,1 @@
+copy = [".dev.vars", "wrangler.local.toml"]
